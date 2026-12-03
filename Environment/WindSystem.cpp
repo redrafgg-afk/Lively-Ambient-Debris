@@ -30,18 +30,18 @@ void CWindSystem::SaveDefaultConfig(void* filePtr) {
     FILE* f = static_cast<FILE*>(filePtr);
     if (!f) return;
     std::fprintf(f, "[WindSimulation]\n");
-    std::fprintf(f, "WindForceX=20.0\n");
-    std::fprintf(f, "WindForceY=20.0\n");
-    std::fprintf(f, "WindForceZ=15.0\n");
+    std::fprintf(f, "WindForceX=15.0\n");
+    std::fprintf(f, "WindForceY=15.0\n");
+    std::fprintf(f, "WindForceZ=30.0\n");
     std::fprintf(f, "WindScale=0.05\n");
     std::fprintf(f, "WindFrequency=0.25\n");
     std::fprintf(f, "WindThreshold=0.65\n\n");
 }
 
 void CWindSystem::LoadConfig(const char* iniPath) {
-    vecBaseWindForce.x = ReadIniFloatLocal("WindSimulation", "WindForceX", 20.0f, iniPath);
-    vecBaseWindForce.y = ReadIniFloatLocal("WindSimulation", "WindForceY", 20.0f, iniPath);
-    vecBaseWindForce.z = ReadIniFloatLocal("WindSimulation", "WindForceZ", 15.0f, iniPath);
+    vecBaseWindForce.x = ReadIniFloatLocal("WindSimulation", "WindForceX", 15.0f, iniPath);
+    vecBaseWindForce.y = ReadIniFloatLocal("WindSimulation", "WindForceY", 15.0f, iniPath);
+    vecBaseWindForce.z = ReadIniFloatLocal("WindSimulation", "WindForceZ", 30.0f, iniPath);
     fWindScale = ReadIniFloatLocal("WindSimulation", "WindScale", 0.05f, iniPath);
     fWindFrequency = ReadIniFloatLocal("WindSimulation", "WindFrequency", 0.25f, iniPath);
     fWindThreshold = ClampFloat(ReadIniFloatLocal("WindSimulation", "WindThreshold", 0.65f, iniPath), 0.0f, 0.99f);
