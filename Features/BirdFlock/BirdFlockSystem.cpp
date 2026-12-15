@@ -2048,7 +2048,36 @@ void CBirdFlockSystem::BuildBirdMesh(
 }
 
 void CBirdFlockSystem::RenderViaRwIm3D(size_t visibleCount) {
-    bool useFadeBlend = bAnyBirdFading.load(std::memory_order_relaxed);
+    if (visibleCount == 0) return;
+
+    const bool useFadeBlend = bAnyBirdFading.load(std::memory_order_relaxed);
+    RwRaster* batchRaster = (sBackendMode == eBirdRenderBackend::RW_IM3D_TEXTURED) ? pCachedProcRaster : nullptr;
+
+    void* prevZTest = nullptr;
+    void* prevZWrite = nullptr;
+    void* prevCullMode = nullptr;
+    void* prevFogEnable = nullptr;
+    void* prevShadeMode = nullptr;
+    void* prevTexFilter = nullptr;
+    void* prevVertexAlpha = nullptr;
+    void* prevSrcBlend = nullptr;
+    void* prevDestBlend = nullptr;
+    void* prevAlphaTestFunc = nullptr;
+    void* prevAlphaTestRef = nullptr;
+    void* prevTexRaster = nullptr;
+
+    RwRenderStateGet(rwRENDERSTATEZTESTENABLE, &prevZTest);
+    RwRenderStateGet(rwRENDERSTATEZWRITEENABLE, &prevZWrite);
+    RwRenderStateGet(rwRENDERSTATECULLMODE, &prevCullMode);
+    RwRenderStateGet(rwRENDERSTATEFOGENABLE, &prevFogEnable);
+    RwRenderStateGet(rwRENDERSTATESHADEMODE, &prevShadeMode);
+    RwRenderStateGet(rwRENDERSTATETEXTUREFILTER, &prevTexFilter);
+    RwRenderStateGet(rwRENDERSTATEVERTEXALPHAENABLE, &prevVertexAlpha);
+    RwRenderStateGet(rwRENDERSTATESRCBLEND, &prevSrcBlend);
+    RwRenderStateGet(rwRENDERSTATEDESTBLEND, &prevDestBlend);
+    RwRenderStateGet(rwRENDERSTATEALPHATESTFUNCTION, &prevAlphaTestFunc);
+    RwRenderStateGet(rwRENDERSTATEALPHATESTFUNCTIONREF, &prevAlphaTestRef);
+    RwRenderStateGet(rwRENDERSTATETEXTURERASTER, &prevTexRaster);
 
     RwRenderStateSet(rwRENDERSTATEZTESTENABLE, reinterpret_cast<void*>(TRUE));
     RwRenderStateSet(rwRENDERSTATECULLMODE, reinterpret_cast<void*>(rwCULLMODECULLNONE));
@@ -2056,14 +2085,14 @@ void CBirdFlockSystem::RenderViaRwIm3D(size_t visibleCount) {
     RwRenderStateSet(rwRENDERSTATESHADEMODE, reinterpret_cast<void*>(rwSHADEMODEGOURAUD));
     RwRenderStateSet(rwRENDERSTATETEXTUREFILTER, reinterpret_cast<void*>(rwFILTERLINEAR));
 
-    if (sBackendMode == eBirdRenderBackend::RW_IM3D_TEXTURED && pCachedProcRaster != nullptr) {
+    if (batchRaster != nullptr) {
         RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, reinterpret_cast<void*>(FALSE));
         RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, reinterpret_cast<void*>(TRUE));
         RwRenderStateSet(rwRENDERSTATESRCBLEND, reinterpret_cast<void*>(rwBLENDSRCALPHA));
         RwRenderStateSet(rwRENDERSTATEDESTBLEND, reinterpret_cast<void*>(rwBLENDINVSRCALPHA));
         RwRenderStateSet(rwRENDERSTATEALPHATESTFUNCTION, reinterpret_cast<void*>(rwALPHATESTFUNCTIONGREATEREQUAL));
         RwRenderStateSet(rwRENDERSTATEALPHATESTFUNCTIONREF, reinterpret_cast<void*>(3));
-        RwRenderStateSet(rwRENDERSTATETEXTURERASTER, reinterpret_cast<void*>(pCachedProcRaster));
+        RwRenderStateSet(rwRENDERSTATETEXTURERASTER, reinterpret_cast<void*>(batchRaster));
     }
     else {
         RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, reinterpret_cast<void*>(useFadeBlend ? FALSE : TRUE));
@@ -2083,12 +2112,18 @@ void CBirdFlockSystem::RenderViaRwIm3D(size_t visibleCount) {
         RwIm3DEnd();
     }
 
-    RwRenderStateSet(rwRENDERSTATEALPHATESTFUNCTION, reinterpret_cast<void*>(rwALPHATESTFUNCTIONALWAYS));
-    RwRenderStateSet(rwRENDERSTATEALPHATESTFUNCTIONREF, reinterpret_cast<void*>(0));
-    RwRenderStateSet(rwRENDERSTATETEXTURERASTER, reinterpret_cast<void*>(nullptr));
-    RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, reinterpret_cast<void*>(FALSE));
-    RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, reinterpret_cast<void*>(TRUE));
-    RwRenderStateSet(rwRENDERSTATECULLMODE, reinterpret_cast<void*>(rwCULLMODECULLBACK));
+    RwRenderStateSet(rwRENDERSTATETEXTURERASTER, prevTexRaster);
+    RwRenderStateSet(rwRENDERSTATEALPHATESTFUNCTIONREF, prevAlphaTestRef);
+    RwRenderStateSet(rwRENDERSTATEALPHATESTFUNCTION, prevAlphaTestFunc);
+    RwRenderStateSet(rwRENDERSTATEDESTBLEND, prevDestBlend);
+    RwRenderStateSet(rwRENDERSTATESRCBLEND, prevSrcBlend);
+    RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, prevVertexAlpha);
+    RwRenderStateSet(rwRENDERSTATETEXTUREFILTER, prevTexFilter);
+    RwRenderStateSet(rwRENDERSTATESHADEMODE, prevShadeMode);
+    RwRenderStateSet(rwRENDERSTATEFOGENABLE, prevFogEnable);
+    RwRenderStateSet(rwRENDERSTATECULLMODE, prevCullMode);
+    RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, prevZWrite);
+    RwRenderStateSet(rwRENDERSTATEZTESTENABLE, prevZTest);
 }
 
 void CBirdFlockSystem::RenderViaDirectD3D9(size_t visibleCount) {

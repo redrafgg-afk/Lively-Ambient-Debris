@@ -3,6 +3,7 @@
 #include "Environment/WindSystem.h"
 #include "Features/Leaf/LeafSystem.h"
 #include "Features/BirdFlock/BirdFlockSystem.h"
+#include "Features/FishSchool/FishSchoolSystem.h"
 
 #include <windows.h>
 #include <string>
@@ -13,7 +14,14 @@ using namespace plugin;
 
 namespace {
     std::string g_IniPath;
-    constexpr uintptr_t kRenderHookAddr = 0x53E175;
+
+    // 0x53E1AF = call CVisibilityPlugins::RenderWeaponPedsForPC (0x732F30) at the end of RenderScene
+    // Leaves 0x53E175 (CSkidmarks::Render) 100% intact for base game & Proper Shaders
+    constexpr uintptr_t kRenderHookAddr = 0x53E1AF;
+    constexpr uintptr_t kDefaultTargetAddr = 0x732F30;
+    using RenderFn = void(__cdecl*)();
+
+    RenderFn g_OrigCallTarget = nullptr;
     uint32_t g_LastUpdatedFrame = 0xFFFFFFFFu;
 
     std::string GetModuleDirectory() {
@@ -48,6 +56,7 @@ namespace {
                     CLeafSystem::SaveDefaultConfig(f);
                     CWindSystem::SaveDefaultConfig(f);
                     CBirdFlockSystem::SaveDefaultConfig(f);
+                    CFishSchoolSystem::SaveDefaultConfig(f);
                     std::fclose(f);
                 }
             }
@@ -59,6 +68,7 @@ namespace {
         CWindSystem::LoadConfig(g_IniPath.c_str());
         CLeafSystem::Init(g_IniPath.c_str());
         CBirdFlockSystem::Init(g_IniPath.c_str());
+        CFishSchoolSystem::Init(g_IniPath.c_str());
         g_LastUpdatedFrame = 0xFFFFFFFFu;
     }
 
@@ -67,7 +77,7 @@ namespace {
             InitAllSystems();
         }
 
-        // Pastikan update hanya jalan 1x per frame meskipun dipanggil dari gameProcessEvent & RenderAllSystems
+        // Ensure update runs once per frame even when invoked from both gameProcessEvent & RenderAllSystems
         uint32_t currentFrame = CTimer::m_FrameCounter;
         if (currentFrame == g_LastUpdatedFrame) {
             return;
@@ -82,14 +92,20 @@ namespace {
         CWindSystem::Update(currentTime);
         CLeafSystem::Update(baseDt, currentTime);
         CBirdFlockSystem::Update(baseDt);
+        CFishSchoolSystem::Update(baseDt);
     }
 
-    void RenderAllSystems() {
-        // Jalankan Update tepat sebelum Render di dalam RenderScene (kunci agar CLeafSystem muncul di SA-MP)
-        UpdateAllSystems();
+    void __cdecl RenderAllSystems() {
+        // 1. Call original CVisibilityPlugins::RenderWeaponPedsForPC first
+        if (g_OrigCallTarget != nullptr) {
+            g_OrigCallTarget();
+        }
 
+        // 2. Execute Update & Render for leaves, bird flocks, and open-sea fish schools
+        UpdateAllSystems();
         CLeafSystem::Render();
         CBirdFlockSystem::Render();
+        CFishSchoolSystem::Render();
     }
 
     void EnsureSimpleRenderHook() {
@@ -100,6 +116,7 @@ namespace {
             int32_t relOffset = patch::GetInt(kRenderHookAddr + 1, false);
             uintptr_t currentTarget = kRenderHookAddr + 5 + static_cast<uintptr_t>(relOffset);
             if (currentTarget != ourFunc) {
+                g_OrigCallTarget = reinterpret_cast<RenderFn>(currentTarget);
                 patch::RedirectCall(kRenderHookAddr, RenderAllSystems);
             }
         }
@@ -112,6 +129,9 @@ namespace {
                 }
             }
             if (is5ByteNop) {
+                if (g_OrigCallTarget == nullptr) {
+                    g_OrigCallTarget = reinterpret_cast<RenderFn>(kDefaultTargetAddr);
+                }
                 patch::RedirectCall(kRenderHookAddr, RenderAllSystems);
             }
         }
@@ -124,18 +144,19 @@ public:
         Events::initGameEvent += []() {
             InitAllSystems();
             EnsureSimpleRenderHook();
-            };
+        };
 
         Events::gameProcessEvent += []() {
             UpdateAllSystems();
             EnsureSimpleRenderHook();
-            };
+        };
 
         Events::shutdownRwEvent += []() {
+            CFishSchoolSystem::Shutdown();
             CBirdFlockSystem::Shutdown();
             CLeafSystem::Shutdown();
             g_LastUpdatedFrame = 0xFFFFFFFFu;
-            };
+        };
 
         EnsureSimpleRenderHook();
     }

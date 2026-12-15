@@ -22,7 +22,9 @@ public:
     static bool bDynamicQuotaScaling;
     static int nEffectiveQuota;
     static float fSmoothedFrameTime;
-    static int nGroundRaycastBudget;
+    static float fRaycastTokens;
+    static float fRespawnTokens;
+    static bool TryConsumeRaycastToken();
 
     // Segregated Active Lists (O(1) swap-remove)
     static int aAirborneList[MAX_LEAVES_LIMIT];
@@ -74,7 +76,7 @@ public:
     static LeafTriggerSource aActiveVehs[MAX_TRIGGER_VEHS_CAP];
     static int nActiveVehCount;
 
-    // Cache kandidat entitas terdekat untuk attachment (diisi 1x per frame)
+    // Nearest entity candidate cache for attachment (populated 1x per frame)
     static constexpr int MAX_ATTACH_CACHE = 16;
     static CVehicle* aAttachVehCache[MAX_ATTACH_CACHE];
     static int nAttachVehCacheCount;
@@ -110,6 +112,7 @@ public:
     static bool bSnapToGroundOnStart;
     static bool bFlightCanopyBonus;
     static bool bIsSystemSuppressed;
+    static bool bIsCamCovered;
     static float fGroundZPadding;
     static float fUnderwaterGroundZPadding;
 
@@ -143,5 +146,5 @@ public:
     static void RemoveLeafFromSpatialCell(int leafIdx);
     static void EnqueueRespawn(int leafIdx);
     static void ProcessRespawnQueue(const CVector& playerPos, const CVector& windVec, float currentTime, int maxPerFrame);
-    static bool QueryGroundCached(float x, float y, float refZ, float currentTime, bool allowRaycast, GroundSampleResult& outGround, bool& outOverWater, float upOffset = 1.25f);
+    static bool QueryGroundCached(float x, float y, float refZ, float currentTime, bool allowRaycast, GroundSampleResult& outGround, bool& outOverWater, float upOffset = 1.25f, bool* outHasCeiling = nullptr);
 };

@@ -60,15 +60,20 @@ bool CSurfaceScanner::SampleGround(
     float downOffset,
     GroundSampleResult& outResult,
     bool checkBuildings,
-    bool checkObjects
+    bool checkObjects,
+    bool* outHasCeiling,
+    bool checkCeilingObjects
 ) {
     outResult.bValid = false;
+    if (outHasCeiling) *outHasCeiling = false;
+
     CColPoint colPoint;
     CEntity* hitEntity = nullptr;
+    float bottomZ = refZ - downOffset;
 
-    if (CWorld::ProcessVerticalLine(
+    bool hit = CWorld::ProcessVerticalLine(
         CVector(x, y, refZ + upOffset),
-        refZ - downOffset,
+        bottomZ,
         colPoint,
         hitEntity,
         checkBuildings,
@@ -78,11 +83,110 @@ bool CSurfaceScanner::SampleGround(
         false,
         false,
         nullptr
-    )) {
+    );
+
+    // Dual-layer ground check: if the primary probe hit a surface above refZ (such as a tunnel roof
+    // or upper parking deck), test from refZ + 0.25f downward to find the true floor underneath
+    if (hit && colPoint.m_vecPoint.z > refZ + 0.35f && (refZ + 0.25f) > bottomZ) {
+        CColPoint lowerCol;
+        CEntity* lowerEnt = nullptr;
+        bool lowerHit = CWorld::ProcessVerticalLine(
+            CVector(x, y, refZ + 0.25f),
+            bottomZ,
+            lowerCol,
+            lowerEnt,
+            checkBuildings,
+            false, // vehicles
+            false, // peds
+            checkObjects,
+            false,
+            false,
+            nullptr
+        );
+
+        int lowerSkipTries = 0;
+        while (lowerHit && lowerCol.m_vecNormal.z < 0.45f && lowerSkipTries < 2) {
+            float retryZ = lowerCol.m_vecPoint.z - 0.08f;
+            if (retryZ <= bottomZ) {
+                lowerHit = false;
+                break;
+            }
+            lowerHit = CWorld::ProcessVerticalLine(
+                CVector(x, y, retryZ),
+                bottomZ,
+                lowerCol,
+                lowerEnt,
+                checkBuildings,
+                false,
+                false,
+                checkObjects,
+                false,
+                false,
+                nullptr
+            );
+            ++lowerSkipTries;
+        }
+
+        if (lowerHit && lowerCol.m_vecNormal.z >= 0.45f) {
+            // Floor exists at or below refZ; discard the upper roof/deck hit
+            colPoint = lowerCol;
+            hitEntity = lowerEnt;
+            hit = true;
+        }
+        else if (colPoint.m_vecNormal.z < 0.45f) {
+            // Underside ceiling polygon with no valid floor below
+            hit = false;
+        }
+    }
+
+    // Step past multi-layered underside ceiling polygons (normal.z < 0.45f) to reach the floor
+    int ceilingSkipTries = 0;
+    while (hit && colPoint.m_vecNormal.z < 0.45f && ceilingSkipTries < 2) {
+        float retryTopZ = colPoint.m_vecPoint.z - 0.08f;
+        if (retryTopZ <= bottomZ) {
+            hit = false;
+            break;
+        }
+        hit = CWorld::ProcessVerticalLine(
+            CVector(x, y, retryTopZ),
+            bottomZ,
+            colPoint,
+            hitEntity,
+            checkBuildings,
+            false, // vehicles
+            false, // peds
+            checkObjects,
+            false,
+            false,
+            nullptr
+        );
+        ++ceilingSkipTries;
+    }
+
+    if (hit && colPoint.m_vecNormal.z >= 0.45f) {
         outResult.bValid = true;
         outResult.fGroundZ = colPoint.m_vecPoint.z;
         outResult.vecNormal = colPoint.m_vecNormal;
         outResult.nSurfaceType = colPoint.m_nSurfaceTypeB;
+
+        if (outHasCeiling) {
+            // Top-down ceiling probe (GTA:SA ProcessVerticalLine requires startZ > endZ)
+            CColPoint ceilCol;
+            CEntity* ceilEnt = nullptr;
+            *outHasCeiling = CWorld::ProcessVerticalLine(
+                CVector(x, y, outResult.fGroundZ + 32.0f),
+                outResult.fGroundZ + 0.50f,
+                ceilCol,
+                ceilEnt,
+                true,                // buildings
+                false,               // vehicles
+                false,               // peds
+                checkCeilingObjects, // objects (enabled on camera probe, skipped on per-leaf spawns)
+                false,               // dummies
+                false,               // doSeeThroughCheck
+                nullptr
+            );
+        }
 
         float dayLight = static_cast<float>(colPoint.m_nLightingB.day) / 15.0f;
         float nightLight = static_cast<float>(colPoint.m_nLightingB.night) / 15.0f;

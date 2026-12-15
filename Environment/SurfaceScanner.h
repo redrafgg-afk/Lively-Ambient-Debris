@@ -29,6 +29,8 @@ public:
         float downOffset,
         GroundSampleResult& outResult,
         bool checkBuildings = true,
-        bool checkObjects = false
+        bool checkObjects = false,
+        bool* outHasCeiling = nullptr,
+        bool checkCeilingObjects = false
     );
 };

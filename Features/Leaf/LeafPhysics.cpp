@@ -11,14 +11,84 @@
 #include "CVehicle.h"
 #include "CEntity.h"
 #include "CWeather.h"
+#include "CTimer.h"
 #include "common.h"
 #include <cmath>
 #include <cstdlib>
 
 namespace {
+    struct CachedPedBoneFrame {
+        CPed* ped;
+        int boneId;
+        unsigned int frame;
+        RwV3d bonePos;
+        CVector boneRight;
+        CVector boneFwd;
+        CVector boneAxis;
+    };
+
+    inline int GetChildBoneForAttach(int boneId) {
+        switch (boneId) {
+        case 3:  return 4;
+        case 4:  return 5;
+        case 5:  return 6;
+        case 6:  return 5;
+        case 32: return 33;
+        case 22: return 23;
+        case 33: return 34;
+        case 23: return 24;
+        case 41: return 42;
+        case 51: return 52;
+        case 42: return 43;
+        case 52: return 53;
+        default: return 4;
+        }
+    }
+
+    inline const CachedPedBoneFrame& ResolvePedBoneTransformCached(CPed* ped, int boneId, unsigned int frame) {
+        static CachedPedBoneFrame s_Cache[8];
+        static int s_NextSlot = 0;
+
+        for (int i = 0; i < 8; ++i) {
+            if (s_Cache[i].ped == ped && s_Cache[i].boneId == boneId && s_Cache[i].frame == frame) {
+                return s_Cache[i];
+            }
+        }
+
+        CachedPedBoneFrame& slot = s_Cache[s_NextSlot];
+        s_NextSlot = (s_NextSlot + 1) & 7;
+
+        slot.ped = ped;
+        slot.boneId = boneId;
+        slot.frame = frame;
+
+        int childBone = GetChildBoneForAttach(boneId);
+        RwV3d cPos;
+        ped->GetBonePosition(slot.bonePos, boneId, true);
+        ped->GetBonePosition(cPos, childBone, true);
+
+        CVector boneAxis(cPos.x - slot.bonePos.x, cPos.y - slot.bonePos.y, cPos.z - slot.bonePos.z);
+        if (boneId == 6) boneAxis = boneAxis * -1.0f;
+        if (boneAxis.MagnitudeSqr() < 0.0001f) boneAxis = ped->m_matrix->at;
+        FastVecNormalize(boneAxis);
+
+        CVector refVec = ped->m_matrix->up;
+        if (std::fabs(boneAxis.x * refVec.x + boneAxis.y * refVec.y + boneAxis.z * refVec.z) > 0.92f) {
+            refVec = ped->m_matrix->right;
+        }
+        CVector boneRight = VecCross(refVec, boneAxis);
+        FastVecNormalize(boneRight);
+        CVector boneFwd = VecCross(boneAxis, boneRight);
+        FastVecNormalize(boneFwd);
+
+        slot.boneRight = boneRight;
+        slot.boneFwd = boneFwd;
+        slot.boneAxis = boneAxis;
+        return slot;
+    }
+
     inline bool RandomEventRate(float lambda, float dt, uint32_t& rngState) {
-        float p = 1.0f - std::exp(-lambda * dt);
-        return HashToFloat01(rngState) < p;
+        return RandomEventRateFast(lambda, dt, rngState);
     }
 
     inline int WorldToCellCoord(float v) {
@@ -77,8 +147,29 @@ namespace {
         leaf.m_fActivationEaseDuration = durationSec;
     }
 
+    inline bool IsPedSafeForBoneAttachment(CPed* ped) {
+        if (!ped || !CPools::ms_pPedPool || !CPools::ms_pPedPool->IsObjectValid(ped)) {
+            return false;
+        }
+        if (!ped->m_matrix || ped->bFadeOut || !ped->m_pRwClump) {
+            return false;
+        }
+        // Verify skin animation hierarchy exists before CPed::GetBonePosition calls _RpClumpForAllAtomics
+        return GetAnimHierarchyFromSkinClump(ped->m_pRwClump) != nullptr;
+    }
+
+    inline bool IsVehicleSafeForAttachment(CVehicle* veh) {
+        if (!veh || !CPools::ms_pVehiclePool || !CPools::ms_pVehiclePool->IsObjectValid(veh)) {
+            return false;
+        }
+        if (!veh->m_matrix || veh->bFadeOut || !veh->m_pRwClump) {
+            return false;
+        }
+        return veh->m_nStatus != STATUS_WRECKED;
+    }
+
     inline bool TryAttachDebrisToEntity(CLeaf& leaf, int leafIdx, CEntity* entity, const CVector& hitPos, const CVector& hitNormal, float currentTime) {
-        if (!entity || !entity->m_matrix) return false;
+        if (!entity) return false;
         if (leaf.m_eType == eDebrisType::INSECT || leaf.m_eType == eDebrisType::TUMBLEWEED || leaf.m_eType == eDebrisType::POLLEN_DUST) return false;
         if (leaf.m_fSleepTimer < 0.0f) return false;
 
@@ -93,6 +184,7 @@ namespace {
 
         if (isPed) {
             CPed* ped = static_cast<CPed*>(entity);
+            if (!IsPedSafeForBoneAttachment(ped) || !ped->IsAlive() || ped->bInVehicle) return false;
             // ID tulang standar GTA:SA: 3=Spine1, 4=UpperTorso, 5=Neck, 6=Head,
             // 32=L_UpperArm, 22=R_UpperArm, 33=L_ForeArm, 23=R_ForeArm,
             // 41=L_Thigh, 51=R_Thigh, 42=L_Calf, 52=R_Calf
@@ -198,6 +290,7 @@ namespace {
             leaf.m_nAttachBoneId = bestBone;
         }
         else {
+            if (!IsVehicleSafeForAttachment(static_cast<CVehicle*>(entity))) return false;
             CMatrix* mat = entity->m_matrix;
             CVector relWorld = hitPos - mat->pos;
 
@@ -503,7 +596,7 @@ void CLeafPhysics::UpdateAirborne(CLeaf& leaf, float dt, float currentTime, int 
             float invDist = FastInvSqrt(distSq);
             float dist = distSq * invDist;
             float falloff = 1.0f - (dist / exp.radius);
-            float dtBoost = ClampFloat(dt * 24.0f, 0.25f, 1.25f);
+            float dtBoost = ClampFloat(dt * 24.0f, 0.0f, 1.25f);
             float radialImpulse = exp.power * falloff * invMassFactor * dtBoost;
 
             leaf.m_vecVel.x += dx * invDist * radialImpulse;
@@ -580,7 +673,7 @@ void CLeafPhysics::UpdateAirborne(CLeaf& leaf, float dt, float currentTime, int 
 
         float targetVx = activeWindVec.x * 0.16f;
         float targetVy = activeWindVec.y * 0.16f;
-        float blendT = ClampFloat(dt * 1.35f, 0.0f, 1.0f);
+        float blendT = ExpDecayAlpha(1.35f, dt);
         leaf.m_vecVel.x += (targetVx - leaf.m_vecVel.x) * blendT;
         leaf.m_vecVel.y += (targetVy - leaf.m_vecVel.y) * blendT;
 
@@ -677,8 +770,8 @@ void CLeafPhysics::UpdateAirborne(CLeaf& leaf, float dt, float currentTime, int 
                 float speedMag = (velSq > 1e-6f) ? (velSq * FastInvSqrt(velSq)) : 0.0f;
                 float rollAngle = ClampFloat((speedMag / (radiusOffset + 0.05f)) * dt, -0.6f, 0.6f);
 
-                float c = std::cos(rollAngle);
-                float s = std::sin(rollAngle);
+                float c = FastCos(rollAngle);
+                float s = FastSin(rollAngle);
                 float oneMinusC = 1.0f - c;
                 auto rotateAroundAxis = [&](const CVector& v) -> CVector {
                     CVector kCrossV = VecCross(rollAxis, v);
@@ -709,7 +802,7 @@ void CLeafPhysics::UpdateAirborne(CLeaf& leaf, float dt, float currentTime, int 
     else if (leaf.m_eType == eDebrisType::POLLEN_DUST) {
         float targetVx = activeWindVec.x * 0.065f + FastSin(currentTime * 1.9f + index) * 0.85f;
         float targetVy = activeWindVec.y * 0.065f + FastSin(currentTime * 1.6f + index * 1.3f) * 0.85f;
-        float blendT = ClampFloat(dt * 2.2f, 0.0f, 1.0f);
+        float blendT = ExpDecayAlpha(2.2f, dt);
         leaf.m_vecVel.x += (targetVx - leaf.m_vecVel.x) * blendT;
         leaf.m_vecVel.y += (targetVy - leaf.m_vecVel.y) * blendT;
 
@@ -748,7 +841,7 @@ void CLeafPhysics::UpdateAirborne(CLeaf& leaf, float dt, float currentTime, int 
             dartY = -leaf.m_vecVel.y * 1.4f + FastCos(phase) * 1.5f;
         }
 
-        float blendT = ClampFloat(dt * 3.5f, 0.0f, 1.0f);
+        float blendT = ExpDecayAlpha(3.5f, dt);
         leaf.m_vecVel.x += (dartX - leaf.m_vecVel.x) * blendT;
         leaf.m_vecVel.y += (dartY - leaf.m_vecVel.y) * blendT;
 
@@ -797,19 +890,19 @@ void CLeafPhysics::UpdateAirborne(CLeaf& leaf, float dt, float currentTime, int 
         float effectiveGravity = CLeafSystem::fGravity * massFactor;
         if (isSubmerged) {
             effectiveGravity *= 0.24f;
-            leaf.m_vecVel.z *= (1.0f - ClampFloat(dt * 4.5f, 0.0f, 0.85f));
+            leaf.m_vecVel.z *= ExpDecayFactor(4.5f, dt);
             leaf.m_vecVel.x += (activeWindVec.x * 0.015f + FastSin(currentTime * 1.4f + index) * 0.35f) * dt;
             leaf.m_vecVel.y += (activeWindVec.y * 0.015f + FastCos(currentTime * 1.3f + index * 1.2f) * 0.35f) * dt;
         }
         else if (leaf.m_vecVel.z < 0.0f) {
             effectiveGravity *= leaf.m_Phys.gravityFallMult;
-            leaf.m_vecVel.z *= (1.0f - ClampFloat(dt * leaf.m_Phys.dragMult, 0.0f, 0.85f));
+            leaf.m_vecVel.z *= ExpDecayFactor(leaf.m_Phys.dragMult, dt);
         }
         else {
             effectiveGravity *= leaf.m_Phys.gravityRiseMult;
         }
 
-        float horizDamp = 1.0f - ClampFloat(dt * (isSubmerged ? 2.80f : 1.15f), 0.0f, 0.85f);
+        float horizDamp = ExpDecayFactor(isSubmerged ? 2.80f : 1.15f, dt);
         leaf.m_vecVel.z -= effectiveGravity * dt;
         leaf.m_vecVel.x *= horizDamp;
         leaf.m_vecVel.y *= horizDamp;
@@ -845,9 +938,12 @@ void CLeafPhysics::UpdateAirborne(CLeaf& leaf, float dt, float currentTime, int 
 
                 for (int v = 0; v < CLeafSystem::nAttachVehCacheCount; ++v) {
                     CVehicle* veh = CLeafSystem::aAttachVehCache[v];
-                    if (!veh || !veh->m_matrix || veh->m_nStatus == STATUS_WRECKED) continue;
+                    if (!IsVehicleSafeForAttachment(veh)) continue;
 
-                    float dSq = (leaf.m_vecPos - veh->m_matrix->pos).MagnitudeSqr();
+                    CVector relBroad = leaf.m_vecPos - veh->m_matrix->pos;
+                    if (std::fabs(relBroad.x) > 3.6f || std::fabs(relBroad.y) > 3.6f || std::fabs(relBroad.z) > 2.2f) continue;
+
+                    float dSq = relBroad.MagnitudeSqr();
                     if (dSq < nearestDistSq[0]) {
                         nearestDistSq[1] = nearestDistSq[0];
                         nearestVehs[1] = nearestVehs[0];
@@ -872,8 +968,8 @@ void CLeafPhysics::UpdateAirborne(CLeaf& leaf, float dt, float currentTime, int 
 
                     // Batas bodi kendaraan
                     if (std::fabs(lx) < 1.35f && std::fabs(ly) < 2.65f && lz > -0.45f && lz < 1.15f) {
-                        float vehStickChance = ClampFloat(0.32f + weatherChanceBonus, 0.10f, 0.88f);
-                        if (HashToFloat01(leaf.m_nRngState) < vehStickChance) {
+                        float vehStickLambda = 14.0f + wetness * 24.0f;
+                        if (RandomEventRateFast(vehStickLambda, dt, leaf.m_nRngState)) {
                             CVector targetCenter = m->pos + (m->up * ClampFloat(ly, -1.6f, 1.6f)) + (m->at * ClampFloat(lz * 0.35f, -0.1f, 0.35f));
                             CVector rayDir = targetCenter - leaf.m_vecPos;
                             float rayLenSq = rayDir.MagnitudeSqr();
@@ -907,7 +1003,7 @@ void CLeafPhysics::UpdateAirborne(CLeaf& leaf, float dt, float currentTime, int 
             if (CLeafSystem::bAttachToPeds && leaf.m_nState == eLeafState::AIRBORNE && leaf.m_fSleepTimer >= 0.0f && CLeafSystem::nAttachPedCacheCount > 0) {
                 for (int p = 0; p < CLeafSystem::nAttachPedCacheCount; ++p) {
                     CPed* ped = CLeafSystem::aAttachPedCache[p];
-                    if (!ped || !ped->m_matrix || !ped->IsAlive() || ped->bInVehicle) continue;
+                    if (!IsPedSafeForBoneAttachment(ped) || !ped->IsAlive() || ped->bInVehicle) continue;
 
                     CVector pPos = ped->GetPosition();
                     float dx = leaf.m_vecPos.x - pPos.x;
@@ -916,8 +1012,8 @@ void CLeafPhysics::UpdateAirborne(CLeaf& leaf, float dt, float currentTime, int 
 
                     // Batas silinder tubuh ped (radius 0.48m, tinggi -0.85m..0.85m)
                     if ((dx * dx + dy * dy) < 0.23f && dz > -0.85f && dz < 0.85f) {
-                        float pedStickChance = ClampFloat(0.35f + weatherChanceBonus, 0.10f, 0.85f);
-                        if (HashToFloat01(leaf.m_nRngState) < pedStickChance) {
+                        float pedStickLambda = 15.0f + wetness * 22.0f;
+                        if (RandomEventRateFast(pedStickLambda, dt, leaf.m_nRngState)) {
                             CVector outNorm(dx, dy, 0.25f);
                             if (outNorm.MagnitudeSqr() < 0.001f) outNorm = ped->GetForward();
                             FastVecNormalize(outNorm);
@@ -1026,7 +1122,7 @@ void CLeafPhysics::UpdateAirborne(CLeaf& leaf, float dt, float currentTime, int 
             }
 
             if (leaf.m_vecPos.z <= leaf.m_fGroundZ + 0.45f && groundNorm.z >= kSlope45CosThreshold) {
-                leaf.AlignToNormal(groundNorm, dt * 6.0f);
+                leaf.AlignToNormal(groundNorm, ExpDecayAlpha(6.0f, dt));
             }
         }
         else {
@@ -1071,7 +1167,7 @@ void CLeafPhysics::UpdateAirborne(CLeaf& leaf, float dt, float currentTime, int 
                 float scaleDown = 1.0f - (frictionDrop * invVelMag);
                 if (scaleDown < 0.0f) scaleDown = 0.0f;
                 leaf.m_vecVel *= scaleDown;
-                leaf.AlignToNormal(groundNorm, dt * 12.0f);
+                leaf.AlignToNormal(groundNorm, ExpDecayAlpha(12.0f, dt));
             }
         }
     }
@@ -1082,7 +1178,7 @@ void CLeafPhysics::UpdateWaterDrift(CLeaf& leaf, float dt, float currentTime, in
     float targetVx = activeWindVec.x * 0.045f + FastSin(phase * 0.6f) * 0.14f;
     float targetVy = activeWindVec.y * 0.045f + FastCos(phase * 0.55f) * 0.14f;
 
-    float blend = ClampFloat(dt * 1.5f, 0.0f, 1.0f);
+    float blend = ExpDecayAlpha(1.5f, dt);
     leaf.m_vecVel.x += (targetVx - leaf.m_vecVel.x) * blend;
     leaf.m_vecVel.y += (targetVy - leaf.m_vecVel.y) * blend;
     leaf.m_vecVel.z = 0.0f;
@@ -1164,24 +1260,28 @@ void CLeafPhysics::UpdateWaterDrift(CLeaf& leaf, float dt, float currentTime, in
 
 void CLeafPhysics::UpdateAttached(CLeaf& leaf, float dt, float currentTime, int index, const CVector& activeWindVec) {
     CEntity* ent = leaf.m_pAttachedEntity;
-    if (!ent || !ent->m_matrix) {
+    if (!ent) {
         leaf.m_pAttachedEntity = nullptr;
         CLeafSystem::SetLeafState(index, eLeafState::AIRBORNE);
         return;
     }
 
-    // Validasi apakah entitas masih aktif/hidup di pool
+    // Validate pool slot, RW clump, and bone hierarchy before dereferencing entity members
     bool isValidTarget = false;
     CVector entMoveSpeed(0.0f, 0.0f, 0.0f);
     if (leaf.m_bAttachedToVehicle) {
         CVehicle* veh = static_cast<CVehicle*>(ent);
-        isValidTarget = (veh->m_nStatus != STATUS_WRECKED);
-        entMoveSpeed = veh->m_vecMoveSpeed;
+        if (IsVehicleSafeForAttachment(veh)) {
+            isValidTarget = true;
+            entMoveSpeed = veh->m_vecMoveSpeed;
+        }
     }
     else {
         CPed* ped = static_cast<CPed*>(ent);
-        isValidTarget = ped->IsAlive() && !ped->bInVehicle;
-        entMoveSpeed = ped->m_vecMoveSpeed;
+        if (IsPedSafeForBoneAttachment(ped) && ped->IsAlive() && !ped->bInVehicle) {
+            isValidTarget = true;
+            entMoveSpeed = ped->m_vecMoveSpeed;
+        }
     }
 
     if (!isValidTarget) {
@@ -1199,40 +1299,11 @@ void CLeafPhysics::UpdateAttached(CLeaf& leaf, float dt, float currentTime, int 
 
     if (!leaf.m_bAttachedToVehicle && leaf.m_nAttachBoneId >= 0) {
         CPed* ped = static_cast<CPed*>(ent);
-        int childBone = 4;
-        switch (leaf.m_nAttachBoneId) {
-        case 3:  childBone = 4;  break;
-        case 4:  childBone = 5;  break;
-        case 5:  childBone = 6;  break;
-        case 6:  childBone = 5;  break;
-        case 32: childBone = 33; break;
-        case 22: childBone = 23; break;
-        case 33: childBone = 34; break;
-        case 23: childBone = 24; break;
-        case 41: childBone = 42; break;
-        case 51: childBone = 52; break;
-        case 42: childBone = 43; break;
-        case 52: childBone = 53; break;
-        default: childBone = 4;  break;
-        }
-
-        RwV3d bPos, cPos;
-        ped->GetBonePosition(bPos, leaf.m_nAttachBoneId, true); // true = ikuti animasi tulang dinamis
-        ped->GetBonePosition(cPos, childBone, true);
-
-        CVector boneAxis(cPos.x - bPos.x, cPos.y - bPos.y, cPos.z - bPos.z);
-        if (leaf.m_nAttachBoneId == 6) boneAxis = boneAxis * -1.0f;
-        if (boneAxis.MagnitudeSqr() < 0.0001f) boneAxis = ent->m_matrix->at;
-        FastVecNormalize(boneAxis);
-
-        CVector refVec = ent->m_matrix->up;
-        if (std::fabs(boneAxis.x * refVec.x + boneAxis.y * refVec.y + boneAxis.z * refVec.z) > 0.92f) {
-            refVec = ent->m_matrix->right;
-        }
-        CVector boneRight = VecCross(refVec, boneAxis);
-        FastVecNormalize(boneRight);
-        CVector boneFwd = VecCross(boneAxis, boneRight);
-        FastVecNormalize(boneFwd);
+        const CachedPedBoneFrame& boneXf = ResolvePedBoneTransformCached(ped, leaf.m_nAttachBoneId, CLeafSystem::nFrameCounter);
+        const RwV3d& bPos = boneXf.bonePos;
+        const CVector& boneRight = boneXf.boneRight;
+        const CVector& boneFwd = boneXf.boneFwd;
+        const CVector& boneAxis = boneXf.boneAxis;
 
         leaf.m_vecPos.x = bPos.x + boneRight.x * off.x + boneFwd.x * off.y + boneAxis.x * off.z;
         leaf.m_vecPos.y = bPos.y + boneRight.y * off.x + boneFwd.y * off.y + boneAxis.y * off.z;
@@ -1265,7 +1336,9 @@ void CLeafPhysics::UpdateAttached(CLeaf& leaf, float dt, float currentTime, int 
     leaf.m_vecForward = worldForward;
 
     // Kecepatan entitas mempercepat pengikisan waktu tempel (angin/guncangan saat lari atau mengebut)
-    float moveSpdSq = entMoveSpeed.MagnitudeSqr();
+    float rawTimeStep = CTimer::ms_fTimeStep;
+    float normScale = (rawTimeStep > 0.001f) ? (1.0f / rawTimeStep) : 1.0f;
+    float moveSpdSq = entMoveSpeed.MagnitudeSqr() * (normScale * normScale);
     float speedErosion = leaf.m_bAttachedToVehicle
         ? ClampFloat(moveSpdSq * 4.5f, 0.0f, 2.2f)   // Kendaraan ngebut mengikis lebih pelan per m/s agar tetap menempel lebih lama
         : ClampFloat(moveSpdSq * 18.0f, 0.0f, 3.0f); // Ped berlari cepat langsung merontokkan daun
@@ -1291,8 +1364,10 @@ void CLeafPhysics::UpdateAttached(CLeaf& leaf, float dt, float currentTime, int 
         leaf.m_fLastTriggerTime = currentTime;
         leaf.m_vecPos += worldNormal * 0.05f;
 
-        // Warisi sebagian momentum entitas + dorongan lepas lembut
-        leaf.m_vecVel = (entMoveSpeed * 32.0f) + (worldNormal * 0.85f) + (activeWindVec * 0.05f);
+        // Inherit timestep-normalized entity velocity so detach momentum is invariant across FPS
+        float rawTimeStep = CTimer::ms_fTimeStep;
+        float detachVelScale = (rawTimeStep > 0.001f) ? (32.0f / rawTimeStep) : 32.0f;
+        leaf.m_vecVel = (entMoveSpeed * detachVelScale) + (worldNormal * 0.85f) + (activeWindVec * 0.05f);
         leaf.m_vecVel.z += 0.45f;
         CLeafSystem::SetLeafState(index, eLeafState::AIRBORNE);
         leaf.m_fSleepTimer = -0.85f; // Cegah langsung menempel lagi ke bodi yang sama sesaat setelah lepas

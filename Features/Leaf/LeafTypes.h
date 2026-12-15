@@ -103,6 +103,7 @@ struct GroundSpatialCacheEntry {
     unsigned char shade;
     unsigned char surfaceType;
     bool overWater;
+    bool hasCeiling;
     float timestamp;
     int worldCellX;
     int worldCellY;

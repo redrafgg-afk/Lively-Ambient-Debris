@@ -1,6 +1,7 @@
 #include "LeafRenderer.h"
 #include "LeafSystem.h"
 #include "LeafBatchRenderer.h"
+#include "LeafLightTracker.h"
 #include "../../Core/MathUtils.h"
 #include "CCamera.h"
 #include "CTimeCycle.h"
@@ -10,6 +11,9 @@
 #include "CColPoint.h"
 #include <cmath>
 #include <cstdlib>
+#include <intrin.h>
+
+#pragma intrinsic(_BitScanForward)
 
 namespace {
     struct AtlasSlotUV {
@@ -178,56 +182,116 @@ namespace {
             }
         }
 
-        if (lod != eRenderLOD::FAR_BILLBOARD && nightBlend > 0.01f) {
-            int leafCellX = WorldToCellCoord(leaf.m_vecPos.x);
-            int leafCellY = WorldToCellCoord(leaf.m_vecPos.y);
+        if (lod != eRenderLOD::FAR_BILLBOARD) {
+            uint32_t vehMask = 0u;
+            uint32_t worldMask = 0u;
+            CLeafLightTracker::QueryCellLightMasks(leaf.m_vecPos.x, leaf.m_vecPos.y, vehMask, worldMask);
 
-            for (int i = 0; i < CLeafSystem::nHeadlightCount; ++i) {
-                const CachedHeadlight& hl = CLeafSystem::aHeadlights[i];
-                if (std::abs(leafCellX - hl.cellX) > 7 || std::abs(leafCellY - hl.cellY) > 7) continue;
+            // 1. Directional vehicle headlights, taillights & emergency siren strobes (bitmask filtered)
+            if (vehMask != 0u) {
+                uint32_t mask = vehMask;
+                while (mask != 0u) {
+                    unsigned long idx = 0;
+                    _BitScanForward(&idx, mask);
+                    mask &= (mask - 1u);
 
-                float dx = leaf.m_vecPos.x - hl.pos.x;
-                float dy = leaf.m_vecPos.y - hl.pos.y;
-                float dz = leaf.m_vecPos.z - hl.pos.z;
-                float hlDistSq = dx * dx + dy * dy + dz * dz;
-                if (hlDistSq > 1296.0f || hlDistSq < 0.05f) continue;
+                    const TrackedVehicleLight& vl = CLeafLightTracker::aVehicleLights[idx];
+                    if (vl.outerWeight <= 0.001f) continue;
 
-                float invDist = FastInvSqrt(hlDistSq);
-                float dot = (dx * hl.fwd.x + dy * hl.fwd.y + dz * hl.fwd.z) * invDist;
+                    float timeWeight = (vl.sirenMode != 0)
+                        ? (vl.dayVisibility + (1.0f - vl.dayVisibility) * nightBlend)
+                        : nightBlend;
+                    if (timeWeight <= 0.01f) continue;
 
-                if (dot > 0.62f) {
-                    float outerCone = ClampFloat((dot - 0.62f) / 0.38f, 0.0f, 1.0f);
-                    outerCone = outerCone * outerCone * (3.0f - 2.0f * outerCone);
+                    float dx = leaf.m_vecPos.x - vl.pos.x;
+                    float dy = leaf.m_vecPos.y - vl.pos.y;
+                    float dz = leaf.m_vecPos.z - vl.pos.z;
+                    float vlDistSq = dx * dx + dy * dy + dz * dz;
+                    if (vlDistSq >= vl.rangeSq || vlDistSq < 0.04f) continue;
 
-                    float innerCone = 0.0f;
-                    if (dot > 0.86f) {
-                        float tIn = ClampFloat((dot - 0.86f) / 0.14f, 0.0f, 1.0f);
-                        innerCone = tIn * tIn;
+                    // Squared-distance attenuation approximation (avoids sqrt & division)
+                    float u = 1.0f - (vlDistSq * vl.invRangeSq);
+                    float distAtten = 0.0f;
+                    if (vl.sirenMode != 0) {
+                        // Compact low-intensity outer vignette (u^4) + bright near-vehicle core hotspot (u^12)
+                        float u2 = u * u;
+                        float u4 = u2 * u2;
+                        float u8 = u4 * u4;
+                        distAtten = u4 * (0.28f + 0.72f * u8);
+                    }
+                    else {
+                        distAtten = u * u * u;
                     }
 
-                    float dist = hlDistSq * invDist;
-                    float normDist = ClampFloat(1.0f - (dist / 36.0f), 0.0f, 1.0f);
-                    float distAtten = normDist * normDist;
+                    if (vl.outerCos <= -0.99f) {
+                        // Omnidirectional siren emitter: no FastInvSqrt needed
+                        float lightBoost = vl.outerWeight * distAtten * timeWeight;
+                        r += vl.r * lightBoost;
+                        g += vl.g * lightBoost;
+                        b += vl.b * lightBoost;
+                    }
+                    else {
+                        // Fast squared cone rejection before FastInvSqrt
+                        float rawDot = dx * vl.dir.x + dy * vl.dir.y + dz * vl.dir.z;
+                        if (vl.outerCos >= 0.0f) {
+                            if (rawDot <= 0.0f || (rawDot * rawDot) <= (vl.outerCosSqSigned * vlDistSq)) {
+                                continue;
+                            }
+                        }
 
-                    // Lerp intensitas headlamp sesuai transisi siang <-> malam
-                    float lightBoost = (outerCone * 0.55f + innerCone * 0.65f) * distAtten * nightBlend;
+                        float invDist = FastInvSqrt(vlDistSq);
+                        float dot = rawDot * invDist;
+                        if (dot > vl.outerCos) {
+                            float outerCone = ClampFloat((dot - vl.outerCos) * vl.invOuterSpan, 0.0f, 1.0f);
+                            outerCone = outerCone * outerCone * (3.0f - 2.0f * outerCone);
 
-                    r += 1.00f * lightBoost;
-                    g += 0.92f * lightBoost;
-                    b += 0.74f * lightBoost;
+                            float innerCone = 0.0f;
+                            if (dot > vl.innerCos) {
+                                float tIn = ClampFloat((dot - vl.innerCos) * vl.invInnerSpan, 0.0f, 1.0f);
+                                innerCone = tIn * tIn;
+                            }
+
+                            float lightBoost = (outerCone * vl.outerWeight + innerCone * vl.innerWeight) * distAtten * timeWeight;
+                            r += vl.r * lightBoost;
+                            g += vl.g * lightBoost;
+                            b += vl.b * lightBoost;
+                        }
+                    }
                 }
             }
 
-            if (lod == eRenderLOD::NEAR_FULL) {
-                float dxP = leaf.m_vecPos.x - CLeafSystem::sEnv.playerPosCache.x;
-                float dyP = leaf.m_vecPos.y - CLeafSystem::sEnv.playerPosCache.y;
-                float distPlayerSq = dxP * dxP + dyP * dyP;
-                if (distPlayerSq < 144.0f && distPlayerSq > 0.001f) {
-                    float distP = distPlayerSq * FastInvSqrt(distPlayerSq);
-                    float atten = (1.0f - distP * 0.0833f) * 0.12f * nightBlend;
-                    r += 0.95f * atten;
-                    g += 0.82f * atten;
-                    b += 0.60f * atten;
+            // 2. Streetlights, 2dfx point lights & mod-placed light objects (bitmask filtered)
+            if (worldMask != 0u) {
+                uint32_t mask = worldMask;
+                while (mask != 0u) {
+                    unsigned long idx = 0;
+                    _BitScanForward(&idx, mask);
+                    mask &= (mask - 1u);
+
+                    const TrackedWorldLight& wl = CLeafLightTracker::aWorldLights[idx];
+                    float dx = leaf.m_vecPos.x - wl.pos.x;
+                    float dy = leaf.m_vecPos.y - wl.pos.y;
+                    float dz = leaf.m_vecPos.z - wl.pos.z;
+                    float wlDistSq = dx * dx + dy * dy + dz * dz;
+                    if (wlDistSq >= wl.radiusSq || wlDistSq < 0.04f) continue;
+
+                    float u = 1.0f - (wlDistSq * wl.invRadiusSq);
+                    float distAtten = u * u;
+                    float coneBias = 0.82f;
+
+                    if (!wl.isOmni) {
+                        // Fast squared check for downDot = (-dz / dist) >= -0.25f before FastInvSqrt
+                        if (dz > 0.0f && (dz * dz) > (0.0625f * wlDistSq)) {
+                            continue;
+                        }
+                        float downDot = -dz * FastInvSqrt(wlDistSq);
+                        coneBias = 0.42f + 0.58f * ClampFloat(downDot, 0.0f, 1.0f);
+                    }
+
+                    float worldBoost = wl.intensity * distAtten * coneBias * 0.62f;
+                    r += wl.r * worldBoost;
+                    g += wl.g * worldBoost;
+                    b += wl.b * worldBoost;
                 }
             }
         }
@@ -237,6 +301,7 @@ namespace {
 }
 
 void CLeafRenderer::Render() {
+    CLeafLightTracker::EnsureReadyForFrame();
     if (!CLeafSystem::bInitialized || !CLeafSystem::pLeafTexture || CLeafSystem::bIsSystemSuppressed) return;
 
     CVector camPos = TheCamera.GetPosition();
@@ -421,8 +486,15 @@ void CLeafRenderer::Render() {
             const bool leafSubmerged = vis.isSubmerged;
             const float submergedDepth = vis.submergedDepth;
 
-            unsigned int colorInterval = (leafSubmerged || CLeafSystem::sEnv.camUnderwater) ? 1u
-                : ((vis.lod == eRenderLOD::NEAR_FULL) ? 1u : ((vis.lod == eRenderLOD::MID_REDUCED) ? 3u : 6u));
+            uint32_t cellVehMask = 0u;
+            uint32_t cellWorldMask = 0u;
+            if (vis.lod != eRenderLOD::FAR_BILLBOARD) {
+                CLeafLightTracker::QueryCellLightMasks(leaf.m_vecPos.x, leaf.m_vecPos.y, cellVehMask, cellWorldMask);
+            }
+            bool inActiveLightCell = ((cellVehMask | cellWorldMask) != 0u);
+
+            unsigned int colorInterval = (leafSubmerged || CLeafSystem::sEnv.camUnderwater || inActiveLightCell) ? 1u
+                : ((vis.lod == eRenderLOD::NEAR_FULL) ? 3u : ((vis.lod == eRenderLOD::MID_REDUCED) ? 5u : 8u));
             if (leaf.m_nLastColorFrame == 0xFFFFFFFFu || ((CLeafSystem::nFrameCounter - leaf.m_nLastColorFrame) >= colorInterval)) {
                 leaf.m_CachedDynColor = ComputeLeafDynamicColorLOD(
                     leaf, vis.lod, ambientColor, sunDir, sunColor, nightBlend,
@@ -559,6 +631,7 @@ void CLeafRenderer::Render() {
 
     CLeafBatchRenderer::EndBatch();
 
+    // Restore clean RenderWare world defaults (matches pre-refactor alpha-leak fix)
     RwRenderStateSet(rwRENDERSTATETEXTURERASTER, nullptr);
     RwRenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, (void*)FALSE);
     RwRenderStateSet(rwRENDERSTATEZWRITEENABLE, (void*)TRUE);

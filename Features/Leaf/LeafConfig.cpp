@@ -5,6 +5,8 @@
 #include <cstdio>
 #include <cstdlib>
 
+int CLeafConfig::aLocationInstanceOverrides[static_cast<int>(eDebrisLocationZone::COUNT)] = { -1, -1, -1, -1 };
+
 namespace {
     const char* kDebrisIniKeys[11] = {
         "Leaf",
@@ -28,21 +30,81 @@ namespace {
         return static_cast<float>(std::atof(buf));
     }
 
-    void WriteWeightSection(FILE* f, const char* sectionName, const char* description, const DebrisSpawnWeights& w) {
+    void WriteWeightSection(FILE* f, const char* sectionName, const char* description, int instanceOverride, const DebrisSpawnWeights& w) {
+        std::fprintf(f, "; ----------------------------------------------------------------------------\n");
         std::fprintf(f, "; %s\n", description);
+        std::fprintf(f, "; ----------------------------------------------------------------------------\n");
         std::fprintf(f, "[%s]\n", sectionName);
+        std::fprintf(f, "; Override maximum active debris particles while in this location:\n");
+        std::fprintf(f, ";   -1 = Use global [General] InstanceCount (Default)\n");
+        std::fprintf(f, ";    0 = Disable debris spawning completely in this location\n");
+        std::fprintf(f, "; 1-%d = Custom maximum particle quota for this location\n", MAX_LEAVES_LIMIT);
+        std::fprintf(f, "InstanceCount=%d\n\n", instanceOverride);
+        std::fprintf(f, "; Relative spawn weights for debris types in this location (0.0 - 100.0):\n");
+        std::fprintf(f, "; Note: Leaf weight controls both ground-level leaves and elevated canopy leaves\n");
+        std::fprintf(f, ";       proportionally. Setting Leaf=0.0 disables all leaves in this location.\n");
         for (int i = 0; i < 11; ++i) {
             std::fprintf(f, "%s=%.1f\n", kDebrisIniKeys[i], w.weights[i]);
         }
         std::fprintf(f, "\n");
     }
 
-    void ReadWeightSection(const char* sectionName, DebrisSpawnWeights& w, const char* iniPath) {
+    void ReadWeightSection(const char* sectionName, int& outInstanceOverride, DebrisSpawnWeights& w, const char* iniPath) {
+        int rawOverride = GetPrivateProfileIntA(sectionName, "InstanceCount", -1, iniPath);
+        if (rawOverride < 0) {
+            outInstanceOverride = -1;
+        }
+        else {
+            outInstanceOverride = (rawOverride > MAX_LEAVES_LIMIT) ? MAX_LEAVES_LIMIT : rawOverride;
+        }
+
         for (int i = 0; i < 11; ++i) {
             float val = ReadIniFloatLeaf(sectionName, kDebrisIniKeys[i], w.weights[i], iniPath);
             w.weights[i] = (val < 0.0f) ? 0.0f : val;
         }
     }
+}
+
+eDebrisLocationZone CLeafConfig::ResolveLocationZone(eBiomeZone biome, unsigned char surfaceType) {
+    if (biome == eBiomeZone::DESERT) {
+        return eDebrisLocationZone::DESERT;
+    }
+    if (biome == eBiomeZone::FOREST_RURAL) {
+        return eDebrisLocationZone::FOREST_RURAL;
+    }
+    if (CSurfaceScanner::IsNaturalGroundSurface(surfaceType)) {
+        return eDebrisLocationZone::CITY_NATURAL;
+    }
+    return eDebrisLocationZone::CITY_URBAN;
+}
+
+const DebrisSpawnWeights& CLeafConfig::GetLocationWeights(eDebrisLocationZone zone) {
+    switch (zone) {
+    case eDebrisLocationZone::DESERT:       return CLeafSystem::sWeightsDesert;
+    case eDebrisLocationZone::FOREST_RURAL: return CLeafSystem::sWeightsForest;
+    case eDebrisLocationZone::CITY_NATURAL: return CLeafSystem::sWeightsCityNatural;
+    case eDebrisLocationZone::CITY_URBAN:
+    default:                                return CLeafSystem::sWeightsCityUrban;
+    }
+}
+
+int CLeafConfig::GetEffectiveInstanceCount(eBiomeZone biome, unsigned char surfaceType) {
+    eDebrisLocationZone zone = ResolveLocationZone(biome, surfaceType);
+    int overrideVal = aLocationInstanceOverrides[static_cast<int>(zone)];
+    if (overrideVal >= 0) {
+        return (overrideVal > MAX_LEAVES_LIMIT) ? MAX_LEAVES_LIMIT : overrideVal;
+    }
+    return CLeafSystem::nInstanceCount;
+}
+
+int CLeafConfig::GetMaxConfiguredInstanceCap() {
+    int highest = CLeafSystem::nInstanceCount;
+    for (int i = 0; i < static_cast<int>(eDebrisLocationZone::COUNT); ++i) {
+        if (aLocationInstanceOverrides[i] > highest) {
+            highest = aLocationInstanceOverrides[i];
+        }
+    }
+    return (highest > MAX_LEAVES_LIMIT) ? MAX_LEAVES_LIMIT : highest;
 }
 
 void CLeafConfig::SaveDefaultConfig(void* filePtr) {
@@ -54,7 +116,8 @@ void CLeafConfig::SaveDefaultConfig(void* filePtr) {
     std::fprintf(f, "; ============================================================================\n\n");
 
     std::fprintf(f, "[General]\n");
-    std::fprintf(f, "; Maximum number of active ambient debris particles around the player (16 - 1500)\n");
+    std::fprintf(f, "; Global maximum number of active ambient debris particles around the player (16 - %d)\n", MAX_LEAVES_LIMIT);
+    std::fprintf(f, "; Can be overridden per location in the [DebrisWeights_*] sections below.\n");
     std::fprintf(f, "InstanceCount=850\n");
     std::fprintf(f, "; Automatically reduces particle quota when frame time spikes (1 = Enabled, 0 = Disabled)\n");
     std::fprintf(f, "DynamicQuotaScaling=1\n");
@@ -86,29 +149,35 @@ void CLeafConfig::SaveDefaultConfig(void* filePtr) {
     std::fprintf(f, "UnderwaterGroundPadding=0.095\n\n");
 
     std::fprintf(f, "[LeafDistribution]\n");
-    std::fprintf(f, "; Split percentage between elevated canopy-drifting leaves and ground-level debris.\n");
+    std::fprintf(f, "; Base split percentage between elevated canopy-drifting leaves and ground-level debris.\n");
     std::fprintf(f, "; Values are automatically normalized if their sum does not equal 100.\n");
-    std::fprintf(f, "; CanopyLeafPercentage: Leaves spawning high in the air (4.5m to SpawnHeight) and drifting down.\n");
+    std::fprintf(f, "; Actual canopy leaf spawns scale proportionally with the active location's Leaf weight\n");
+    std::fprintf(f, "; (e.g., lowering Leaf reduces both canopy and ground leaves; Leaf=0.0 disables both).\n");
+    std::fprintf(f, "; CanopyLeafPercentage: Base ratio of leaves spawning high in the air (4.5m to SpawnHeight).\n");
     std::fprintf(f, "CanopyLeafPercentage=12.0\n");
-    std::fprintf(f, "; GroundLeafPercentage: Leaves and debris spawning near or resting on the ground surface.\n");
+    std::fprintf(f, "; GroundLeafPercentage: Base ratio of leaves and debris spawning near or on the ground.\n");
     std::fprintf(f, "GroundLeafPercentage=88.0\n");
     std::fprintf(f, "; Spawn bonus canopy leaves when flying at low or medium altitude (1 = Enabled, 0 = Disabled)\n");
     std::fprintf(f, "FlightCanopyBonus=1\n\n");
 
     std::fprintf(f, "; ============================================================================\n");
-    std::fprintf(f, "; Debris Spawn Percentages by Location (0.0 - 100.0)\n");
-    std::fprintf(f, "; Each category is automatically normalized to 100%%, allowing you to freely\n");
-    std::fprintf(f, "; adjust weights or set unwanted debris types to 0.0.\n");
+    std::fprintf(f, "; Debris Spawn Percentages & Quota Overrides by Location\n");
+    std::fprintf(f, "; Each category's weights are automatically normalized to 100%%, allowing you to\n");
+    std::fprintf(f, "; freely adjust weights or set unwanted debris types to 0.0.\n");
     std::fprintf(f, "; ============================================================================\n\n");
 
     WriteWeightSection(f, "DebrisWeights_Desert",
-        "Bone County & Tierra Robada desert zones (sand, arid scrub, tumbleweeds, dust)", CLeafSystem::sWeightsDesert);
+        "Bone County & Tierra Robada desert zones (sand, arid scrub, tumbleweeds, dust)",
+        aLocationInstanceOverrides[static_cast<int>(eDebrisLocationZone::DESERT)], CLeafSystem::sWeightsDesert);
     WriteWeightSection(f, "DebrisWeights_ForestRural",
-        "Red County, Flint County, Whetstone & Mount Chiliad forests and countryside", CLeafSystem::sWeightsForest);
+        "Red County, Flint County, Whetstone & Mount Chiliad forests and countryside",
+        aLocationInstanceOverrides[static_cast<int>(eDebrisLocationZone::FOREST_RURAL)], CLeafSystem::sWeightsForest);
     WriteWeightSection(f, "DebrisWeights_CityNatural",
-        "Urban parks, grass lawns, dirt paths, and natural surfaces inside cities", CLeafSystem::sWeightsCityNatural);
+        "Urban parks, grass lawns, dirt paths, and natural surfaces inside cities",
+        aLocationInstanceOverrides[static_cast<int>(eDebrisLocationZone::CITY_NATURAL)], CLeafSystem::sWeightsCityNatural);
     WriteWeightSection(f, "DebrisWeights_CityUrban",
-        "City streets, sidewalks, asphalt, concrete, and industrial areas", CLeafSystem::sWeightsCityUrban);
+        "City streets, sidewalks, asphalt, concrete, and industrial areas",
+        aLocationInstanceOverrides[static_cast<int>(eDebrisLocationZone::CITY_URBAN)], CLeafSystem::sWeightsCityUrban);
 
     std::fprintf(f, "[Physics]\n");
     std::fprintf(f, "; Maximum number of nearby pedestrians and vehicles that can disturb ground debris\n");
@@ -166,10 +235,14 @@ void CLeafConfig::LoadConfig(const char* iniPath) {
     CLeafSystem::fGroundLeafPct = ClampFloat(ReadIniFloatLeaf("LeafDistribution", "GroundLeafPercentage", 88.0f, iniPath), 0.0f, 100.0f);
     CLeafSystem::bFlightCanopyBonus = GetPrivateProfileIntA("LeafDistribution", "FlightCanopyBonus", 1, iniPath) != 0;
 
-    ReadWeightSection("DebrisWeights_Desert", CLeafSystem::sWeightsDesert, iniPath);
-    ReadWeightSection("DebrisWeights_ForestRural", CLeafSystem::sWeightsForest, iniPath);
-    ReadWeightSection("DebrisWeights_CityNatural", CLeafSystem::sWeightsCityNatural, iniPath);
-    ReadWeightSection("DebrisWeights_CityUrban", CLeafSystem::sWeightsCityUrban, iniPath);
+    ReadWeightSection("DebrisWeights_Desert",
+        aLocationInstanceOverrides[static_cast<int>(eDebrisLocationZone::DESERT)], CLeafSystem::sWeightsDesert, iniPath);
+    ReadWeightSection("DebrisWeights_ForestRural",
+        aLocationInstanceOverrides[static_cast<int>(eDebrisLocationZone::FOREST_RURAL)], CLeafSystem::sWeightsForest, iniPath);
+    ReadWeightSection("DebrisWeights_CityNatural",
+        aLocationInstanceOverrides[static_cast<int>(eDebrisLocationZone::CITY_NATURAL)], CLeafSystem::sWeightsCityNatural, iniPath);
+    ReadWeightSection("DebrisWeights_CityUrban",
+        aLocationInstanceOverrides[static_cast<int>(eDebrisLocationZone::CITY_URBAN)], CLeafSystem::sWeightsCityUrban, iniPath);
 
     int maxPeds = GetPrivateProfileIntA("Physics", "MaxTriggerPeds", 5, iniPath);
     CLeafSystem::nMaxTriggerPeds = (maxPeds < 0) ? 0 : ((maxPeds > MAX_TRIGGER_PEDS_CAP) ? MAX_TRIGGER_PEDS_CAP : maxPeds);

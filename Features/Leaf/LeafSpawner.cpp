@@ -1,4 +1,5 @@
 #include "LeafSpawner.h"
+#include "LeafConfig.h"
 #include "LeafSystem.h"
 #include "../../Core/MathUtils.h"
 #include "../../Environment/WindSystem.h"
@@ -35,24 +36,162 @@ namespace {
         return false;
     }
 
-    eDebrisType PickWeightedDebrisType(const DebrisSpawnWeights& w, float roll01) {
+    bool PickWeightedDebrisType(const DebrisSpawnWeights& w, float roll01, eDebrisType& outType, int excludeIndex = -1) {
         float totalWeight = 0.0f;
+        int lastValidIdx = -1;
         for (int i = 0; i < 11; ++i) {
-            totalWeight += w.weights[i];
+            if (i == excludeIndex) continue;
+            if (w.weights[i] > 0.0f) {
+                totalWeight += w.weights[i];
+                lastValidIdx = i;
+            }
         }
-        if (totalWeight <= 0.0001f) {
-            return eDebrisType::LEAF;
+        if (totalWeight <= 0.0001f || lastValidIdx < 0) {
+            return false;
         }
 
         float target = roll01 * totalWeight;
         float accum = 0.0f;
         for (int i = 0; i < 11; ++i) {
+            if (i == excludeIndex || w.weights[i] <= 0.0f) continue;
             accum += w.weights[i];
-            if (target <= accum && w.weights[i] > 0.0f) {
-                return static_cast<eDebrisType>(i);
+            if (target <= accum) {
+                outType = static_cast<eDebrisType>(i);
+                return true;
             }
         }
-        return eDebrisType::LEAF;
+        outType = static_cast<eDebrisType>(lastValidIdx);
+        return true;
+    }
+
+    void ApplyDebrisVisualsAndPhysics(CLeaf& leaf, eBiomeZone biome, float baseScale) {
+        switch (leaf.m_eType) {
+        case eDebrisType::LEAF:           leaf.m_nAtlasSlot = static_cast<unsigned char>(leaf.m_nRngState % 3u); leaf.SetScale(baseScale); break;
+        case eDebrisType::NEWSPAPER:      leaf.m_nAtlasSlot = 3; leaf.SetScale(baseScale * 1.75f); break;
+        case eDebrisType::PLASTIC_BAG:    leaf.m_nAtlasSlot = 4; leaf.SetScale(baseScale * 1.65f); leaf.m_nAlpha = 180; break;
+        case eDebrisType::CAN_CAP:        leaf.m_nAtlasSlot = 5; leaf.SetScale(baseScale * 0.80f); break;
+        case eDebrisType::GRAVEL_BRICK:   leaf.m_nAtlasSlot = 6; leaf.SetScale(baseScale * 0.55f); break;
+        case eDebrisType::CIGARETTE_NAIL: leaf.m_nAtlasSlot = 7; leaf.SetScale(baseScale * 0.50f); break;
+        case eDebrisType::GLASS_SHARD:    leaf.m_nAtlasSlot = 8; leaf.SetScale(baseScale * 0.55f); leaf.m_nAlpha = 185; break;
+        case eDebrisType::FEATHER:        leaf.m_nAtlasSlot = 9; leaf.SetScale(baseScale * 0.85f); break;
+        case eDebrisType::TUMBLEWEED:     leaf.m_nAtlasSlot = 10; leaf.SetScale(baseScale * 2.55f); break;
+        case eDebrisType::INSECT: {
+            uint32_t variant = leaf.m_nRngState & 3u;
+            if (variant == 0) {
+                leaf.m_nAtlasSlot = 11;
+                leaf.SetScale(baseScale * 0.72f);
+                leaf.m_nAlpha = 240;
+            }
+            else if (variant == 1) {
+                leaf.m_nAtlasSlot = 13;
+                leaf.SetScale(baseScale * 0.52f);
+                leaf.m_nAlpha = 250;
+            }
+            else if (variant == 2) {
+                leaf.m_nAtlasSlot = 14;
+                leaf.SetScale(baseScale * 0.82f);
+                leaf.m_nAlpha = 235;
+            }
+            else {
+                leaf.m_nAtlasSlot = 15;
+                leaf.SetScale(baseScale * 0.44f);
+                leaf.m_nAlpha = 245;
+            }
+            break;
+        }
+        case eDebrisType::POLLEN_DUST:
+            leaf.m_nAtlasSlot = 12;
+            leaf.SetScale((biome == eBiomeZone::DESERT) ? (baseScale * 0.72f) : (baseScale * 0.24f));
+            leaf.m_nAlpha = (biome == eBiomeZone::DESERT) ? 62 : 140;
+            break;
+        }
+
+        leaf.RebuildPhysicsProps();
+    }
+
+    bool AssignTypeInternal(CLeaf& leaf, eBiomeZone biome, unsigned char surfaceType, bool isTreeLeaf, bool& outAllowCanopySpawn) {
+        outAllowCanopySpawn = false;
+
+        float roll = HashToFloat01(leaf.m_nRngState);
+        float canopyRoll = HashToFloat01(leaf.m_nRngState);
+        float baseScale = CLeafSystem::fScaleMin + HashToFloat01(leaf.m_nRngState) * (CLeafSystem::fScaleMax - CLeafSystem::fScaleMin);
+
+        eDebrisLocationZone locZone = CLeafConfig::ResolveLocationZone(biome, surfaceType);
+        const DebrisSpawnWeights& activeWeights = CLeafConfig::GetLocationWeights(locZone);
+
+        float totalWeight = 0.0f;
+        for (int i = 0; i < 11; ++i) {
+            if (activeWeights.weights[i] > 0.0f) {
+                totalWeight += activeWeights.weights[i];
+            }
+        }
+
+        const int leafIdx = static_cast<int>(eDebrisType::LEAF);
+        float leafWeight = (activeWeights.weights[leafIdx] > 0.0f) ? activeWeights.weights[leafIdx] : 0.0f;
+        bool isLeafAllowed = (leafWeight > 0.0001f) && (totalWeight > 0.0001f);
+        float leafShare01 = isLeafAllowed ? ClampFloat(leafWeight / totalWeight, 0.0f, 1.0f) : 0.0f;
+
+        leaf.m_nAlpha = 250;
+
+        // Low-altitude flight canopy bonus: proportional to active location's Leaf weight (disabled when Leaf=0.0)
+        if (!CLeafSystem::bIsCamCovered && CLeafSystem::sEnv.isFlying && CLeafSystem::bFlightCanopyBonus) {
+            if (!isLeafAllowed || canopyRoll >= leafShare01) {
+                return false;
+            }
+            leaf.m_eType = eDebrisType::LEAF;
+            outAllowCanopySpawn = true;
+            ApplyDebrisVisualsAndPhysics(leaf, biome, baseScale);
+            return true;
+        }
+
+        // Canopy candidate slot: scales proportionally with Leaf weight; falls back to ground debris if not selected
+        if (isTreeLeaf && isLeafAllowed && (canopyRoll < leafShare01)) {
+            leaf.m_eType = eDebrisType::LEAF;
+            outAllowCanopySpawn = true;
+            ApplyDebrisVisualsAndPhysics(leaf, biome, baseScale);
+            return true;
+        }
+
+        if (CLeafSystem::sEnv.camUnderwater && roll < 0.55f) {
+            static constexpr eDebrisType kUnderwaterDebris[4] = {
+                eDebrisType::GRAVEL_BRICK,
+                eDebrisType::CAN_CAP,
+                eDebrisType::CIGARETTE_NAIL,
+                eDebrisType::GLASS_SHARD
+            };
+            eDebrisType candidate = kUnderwaterDebris[leaf.m_nRngState & 3u];
+            if (activeWeights.weights[static_cast<int>(candidate)] > 0.0001f) {
+                leaf.m_eType = candidate;
+                ApplyDebrisVisualsAndPhysics(leaf, biome, baseScale);
+                return true;
+            }
+        }
+
+        eDebrisType pickedType = eDebrisType::LEAF;
+        if (!PickWeightedDebrisType(activeWeights, roll, pickedType)) {
+            return false;
+        }
+
+        leaf.m_eType = pickedType;
+        ApplyDebrisVisualsAndPhysics(leaf, biome, baseScale);
+        return true;
+    }
+
+    bool ResolveCoveredOrWaterInsect(CLeaf& leaf, eBiomeZone biome, unsigned char surfaceType) {
+        eDebrisLocationZone locZone = CLeafConfig::ResolveLocationZone(biome, surfaceType);
+        const DebrisSpawnWeights& activeWeights = CLeafConfig::GetLocationWeights(locZone);
+        float roll = HashToFloat01(leaf.m_nRngState);
+        float baseScale = CLeafSystem::fScaleMin + HashToFloat01(leaf.m_nRngState) * (CLeafSystem::fScaleMax - CLeafSystem::fScaleMin);
+
+        eDebrisType fallbackType = eDebrisType::LEAF;
+        if (!PickWeightedDebrisType(activeWeights, roll, fallbackType, static_cast<int>(eDebrisType::INSECT))) {
+            return false;
+        }
+
+        leaf.m_eType = fallbackType;
+        leaf.m_nAlpha = 250;
+        ApplyDebrisVisualsAndPhysics(leaf, biome, baseScale);
+        return true;
     }
 
     void GenerateBalancedSpawnXY(const CVector& centerPos, int index, uint32_t& rngState, float& outX, float& outY, unsigned char& outClusterId) {
@@ -61,7 +200,7 @@ namespace {
         float minCamDistSq = minCamDist * minCamDist;
         float speed = CLeafSystem::fCamHorizSpeed;
 
-        // Saat bergerak kencang (naik mobil/motor), fokuskan 70% spawn ke sektor depan arah laju kendaraan
+        // When moving at high speed (in a vehicle), bias 70% of spawns into the forward sector
         if (speed > 7.5f && HashToFloat01(rngState) < 0.70f) {
             outClusterId = CLUSTER_COUNT;
             float invSpd = 1.0f / speed;
@@ -110,39 +249,39 @@ namespace {
         outY = centerPos.y + FastSin(angle) * dist;
     }
 
-    bool SampleSpawnGroundDeduplicated(float x, float y, float refZ, bool hasWater, float waterZ, float currentTime, GroundSampleResult& outGround, bool& outOverWater) {
-        static float s_LastSpawnX = 0.0f;
-        static float s_LastSpawnY = 0.0f;
-        static float s_LastSpawnRefZ = -9999.0f;
-        static float s_LastSpawnTime = -100.0f;
-        static bool s_LastSpawnValid = false;
-        static bool s_LastSpawnOverWater = false;
-        static GroundSampleResult s_LastSpawnResult;
+    bool SampleSpawnGroundCached(float x, float y, float refZ, bool hasWater, float waterZ, float currentTime, bool forceRaycast, GroundSampleResult& outGround, bool& outOverWater, bool& outHasCeiling) {
+        int wx = WorldToCellCoord(x);
+        int wy = WorldToCellCoord(y);
+        int bucket = GetSpatialBucketIndex(wx, wy);
 
-        float dx = x - s_LastSpawnX;
-        float dy = y - s_LastSpawnY;
-        if ((dx * dx + dy * dy) < 0.0225f &&
-            std::fabs(refZ - s_LastSpawnRefZ) < 1.5f &&
-            std::fabs(currentTime - s_LastSpawnTime) < 0.50f) {
-            outGround = s_LastSpawnResult;
-            outOverWater = s_LastSpawnOverWater;
-            return s_LastSpawnValid;
+        if (!forceRaycast && bucket >= 0 && bucket < SPATIAL_GRID_CELLS) {
+            const GroundSpatialCacheEntry& entry = CLeafSystem::aGroundCache[bucket];
+            float cacheAge = currentTime - entry.timestamp;
+            if (entry.worldCellX == wx && entry.worldCellY == wy &&
+                cacheAge >= 0.0f && cacheAge < 2.5f &&
+                std::fabs(entry.groundZ - refZ) < 6.0f) {
+                outGround.bValid = !entry.overWater;
+                outGround.fGroundZ = entry.groundZ;
+                outGround.vecNormal = entry.normal;
+                outGround.nSurfaceType = entry.surfaceType;
+                outGround.fShade01 = static_cast<float>(entry.shade) * (1.0f / 255.0f);
+                outOverWater = entry.overWater;
+                outHasCeiling = entry.hasCeiling;
+                return outGround.bValid;
+            }
         }
 
-        s_LastSpawnX = x;
-        s_LastSpawnY = y;
-        s_LastSpawnRefZ = refZ;
-        s_LastSpawnTime = currentTime;
+        if (!forceRaycast && !CLeafSystem::TryConsumeRaycastToken()) {
+            outHasCeiling = CLeafSystem::bIsCamCovered;
+            outOverWater = hasWater;
+            return false;
+        }
 
-        if (CSurfaceScanner::SampleGround(x, y, refZ, 15.0f, 120.0f, outGround, true, false)) {
+        bool hasCeiling = false;
+        if (CSurfaceScanner::SampleGround(x, y, refZ, 2.0f, 120.0f, outGround, true, false, &hasCeiling, false)) {
             outOverWater = hasWater && (outGround.fGroundZ <= waterZ - 0.02f);
-            s_LastSpawnValid = true;
-            s_LastSpawnOverWater = outOverWater;
-            s_LastSpawnResult = outGround;
+            outHasCeiling = hasCeiling;
 
-            int wx = WorldToCellCoord(x);
-            int wy = WorldToCellCoord(y);
-            int bucket = GetSpatialBucketIndex(wx, wy);
             if (bucket >= 0 && bucket < SPATIAL_GRID_CELLS) {
                 GroundSpatialCacheEntry& entry = CLeafSystem::aGroundCache[bucket];
                 entry.worldCellX = wx;
@@ -153,112 +292,20 @@ namespace {
                 entry.surfaceType = outGround.nSurfaceType;
                 entry.shade = static_cast<unsigned char>(outGround.fShade01 * 255.0f);
                 entry.overWater = outOverWater;
+                entry.hasCeiling = hasCeiling;
             }
             return true;
         }
 
-        s_LastSpawnValid = false;
-        s_LastSpawnOverWater = hasWater;
+        outHasCeiling = false;
+        outOverWater = hasWater;
         return false;
     }
 }
 
 void CLeafSpawner::AssignTypeForLocation(CLeaf& leaf, eBiomeZone biome, unsigned char surfaceType, bool isTreeLeaf) {
-    float roll = HashToFloat01(leaf.m_nRngState);
-    float baseScale = CLeafSystem::fScaleMin + HashToFloat01(leaf.m_nRngState) * (CLeafSystem::fScaleMax - CLeafSystem::fScaleMin);
-    bool isNaturalSurf = CSurfaceScanner::IsNaturalGroundSurface(surfaceType);
-
-    leaf.m_nAlpha = 250;
-
-    if (CLeafSystem::sEnv.isFlying && CLeafSystem::bFlightCanopyBonus) {
-        leaf.m_eType = eDebrisType::LEAF;
-        leaf.m_nAtlasSlot = static_cast<unsigned char>(leaf.m_nRngState % 3u);
-        leaf.SetScale(baseScale);
-        leaf.RebuildPhysicsProps();
-        return;
-    }
-
-    if (isTreeLeaf) {
-        if (biome == eBiomeZone::DESERT) {
-            float leafW = CLeafSystem::sWeightsDesert.weights[static_cast<int>(eDebrisType::LEAF)];
-            float dustW = CLeafSystem::sWeightsDesert.weights[static_cast<int>(eDebrisType::POLLEN_DUST)];
-            float sum = leafW + dustW;
-            if (sum > 0.001f) {
-                leaf.m_eType = (roll < (leafW / sum)) ? eDebrisType::LEAF : eDebrisType::POLLEN_DUST;
-            }
-            else {
-                leaf.m_eType = eDebrisType::LEAF;
-            }
-        }
-        else {
-            leaf.m_eType = eDebrisType::LEAF;
-        }
-    }
-    else if (CLeafSystem::sEnv.camUnderwater && roll < 0.55f) {
-        static constexpr eDebrisType kUnderwaterDebris[4] = {
-            eDebrisType::GRAVEL_BRICK,
-            eDebrisType::CAN_CAP,
-            eDebrisType::CIGARETTE_NAIL,
-            eDebrisType::GLASS_SHARD
-        };
-        leaf.m_eType = kUnderwaterDebris[leaf.m_nRngState & 3u];
-    }
-    else {
-        const DebrisSpawnWeights* activeWeights = &CLeafSystem::sWeightsCityUrban;
-        if (biome == eBiomeZone::DESERT) {
-            activeWeights = &CLeafSystem::sWeightsDesert;
-        }
-        else if (biome == eBiomeZone::FOREST_RURAL) {
-            activeWeights = &CLeafSystem::sWeightsForest;
-        }
-        else if (isNaturalSurf) {
-            activeWeights = &CLeafSystem::sWeightsCityNatural;
-        }
-        leaf.m_eType = PickWeightedDebrisType(*activeWeights, roll);
-    }
-
-    switch (leaf.m_eType) {
-    case eDebrisType::LEAF:           leaf.m_nAtlasSlot = static_cast<unsigned char>(leaf.m_nRngState % 3u); leaf.SetScale(baseScale); break;
-    case eDebrisType::NEWSPAPER:      leaf.m_nAtlasSlot = 3; leaf.SetScale(baseScale * 1.75f); break;
-    case eDebrisType::PLASTIC_BAG:    leaf.m_nAtlasSlot = 4; leaf.SetScale(baseScale * 1.65f); leaf.m_nAlpha = 180; break;
-    case eDebrisType::CAN_CAP:        leaf.m_nAtlasSlot = 5; leaf.SetScale(baseScale * 0.80f); break;
-    case eDebrisType::GRAVEL_BRICK:   leaf.m_nAtlasSlot = 6; leaf.SetScale(baseScale * 0.55f); break;
-    case eDebrisType::CIGARETTE_NAIL: leaf.m_nAtlasSlot = 7; leaf.SetScale(baseScale * 0.50f); break;
-    case eDebrisType::GLASS_SHARD:    leaf.m_nAtlasSlot = 8; leaf.SetScale(baseScale * 0.55f); leaf.m_nAlpha = 185; break;
-    case eDebrisType::FEATHER:        leaf.m_nAtlasSlot = 9; leaf.SetScale(baseScale * 0.85f); break;
-    case eDebrisType::TUMBLEWEED:     leaf.m_nAtlasSlot = 10; leaf.SetScale(baseScale * 2.55f); break;
-    case eDebrisType::INSECT: {
-        uint32_t variant = leaf.m_nRngState & 3u;
-        if (variant == 0) {
-            leaf.m_nAtlasSlot = 11;
-            leaf.SetScale(baseScale * 0.72f);
-            leaf.m_nAlpha = 240;
-        }
-        else if (variant == 1) {
-            leaf.m_nAtlasSlot = 13;
-            leaf.SetScale(baseScale * 0.52f);
-            leaf.m_nAlpha = 250;
-        }
-        else if (variant == 2) {
-            leaf.m_nAtlasSlot = 14;
-            leaf.SetScale(baseScale * 0.82f);
-            leaf.m_nAlpha = 235;
-        }
-        else {
-            leaf.m_nAtlasSlot = 15;
-            leaf.SetScale(baseScale * 0.44f);
-            leaf.m_nAlpha = 245;
-        }
-        break;
-    }
-    case eDebrisType::POLLEN_DUST:
-        leaf.m_nAtlasSlot = 12;
-        leaf.SetScale((biome == eBiomeZone::DESERT) ? (baseScale * 0.72f) : (baseScale * 0.24f));
-        leaf.m_nAlpha = (biome == eBiomeZone::DESERT) ? 62 : 140;
-        break;
-    }
-
-    leaf.RebuildPhysicsProps();
+    bool dummyCanopy = false;
+    AssignTypeInternal(leaf, biome, surfaceType, isTreeLeaf, dummyCanopy);
 }
 
 void CLeafSpawner::SpawnInitial(CLeaf& leaf, const CVector& centerPos, int index, bool isTreeLeaf, bool snapToGround) {
@@ -312,9 +359,10 @@ void CLeafSpawner::SpawnInitial(CLeaf& leaf, const CVector& centerPos, int index
     ));
 
     eBiomeZone biome = CSurfaceScanner::DetectBiome(CVector(rx, ry, centerPos.z));
-    AssignTypeForLocation(leaf, biome, 0, isTreeLeaf);
+    bool canopySpawn = false;
+    bool hasValidType = AssignTypeInternal(leaf, biome, 0, isTreeLeaf, canopySpawn);
 
-    if (leaf.m_eType == eDebrisType::TUMBLEWEED) {
+    if (hasValidType && leaf.m_eType == eDebrisType::TUMBLEWEED) {
         GenerateDonutOuterSpawnXY(centerPos, leaf.m_nRngState, rx, ry);
     }
 
@@ -323,18 +371,24 @@ void CLeafSpawner::SpawnInitial(CLeaf& leaf, const CVector& centerPos, int index
 
     GroundSampleResult ground;
     bool sampledOverWater = false;
-    if (SampleSpawnGroundDeduplicated(rx, ry, centerPos.z, hasWater, waterZ, 0.0f, ground, sampledOverWater)) {
+    bool sampledHasCeiling = false;
+    if (SampleSpawnGroundCached(rx, ry, centerPos.z, hasWater, waterZ, 0.0f, true, ground, sampledOverWater, sampledHasCeiling)) {
         leaf.m_bOverWater = sampledOverWater;
         leaf.m_fGroundZ = ground.fGroundZ + (leaf.m_bOverWater ? kUnderwaterGroundZPadding : kGroundZPadding);
         leaf.m_nShade = static_cast<unsigned char>(ground.fShade01 * 255.0f);
         leaf.SetGroundNormal(ground.vecNormal);
 
-        if (leaf.m_eType != eDebrisType::TUMBLEWEED) {
-            AssignTypeForLocation(leaf, biome, ground.nSurfaceType, isTreeLeaf);
+        if (!hasValidType || leaf.m_eType != eDebrisType::TUMBLEWEED) {
+            hasValidType = AssignTypeInternal(leaf, biome, ground.nSurfaceType, isTreeLeaf, canopySpawn);
+            if (!hasValidType) {
+                leaf.m_vecPos = CVector(rx, ry, -9999.0f);
+                CLeafSystem::SetLeafState(index, eLeafState::INACTIVE_RESPAWN);
+                return;
+            }
             if (leaf.m_eType == eDebrisType::TUMBLEWEED) {
                 GenerateDonutOuterSpawnXY(centerPos, leaf.m_nRngState, rx, ry);
                 hasWater = QueryWaterHeightLocal(rx, ry, centerPos.z, waterZ);
-                if (SampleSpawnGroundDeduplicated(rx, ry, centerPos.z, hasWater, waterZ, 0.0f, ground, sampledOverWater)) {
+                if (SampleSpawnGroundCached(rx, ry, centerPos.z, hasWater, waterZ, 0.0f, true, ground, sampledOverWater, sampledHasCeiling)) {
                     leaf.m_bOverWater = sampledOverWater;
                     leaf.m_fGroundZ = ground.fGroundZ + (leaf.m_bOverWater ? kUnderwaterGroundZPadding : kGroundZPadding);
                     leaf.m_nShade = static_cast<unsigned char>(ground.fShade01 * 255.0f);
@@ -343,23 +397,29 @@ void CLeafSpawner::SpawnInitial(CLeaf& leaf, const CVector& centerPos, int index
             }
         }
 
-        if (leaf.m_eType == eDebrisType::INSECT && leaf.m_bOverWater) {
-            leaf.m_eType = eDebrisType::LEAF;
-            leaf.m_nAtlasSlot = static_cast<unsigned char>(leaf.m_nRngState % 3u);
-            leaf.SetScale(CLeafSystem::fScaleMin + HashToFloat01(leaf.m_nRngState) * (CLeafSystem::fScaleMax - CLeafSystem::fScaleMin));
-            leaf.RebuildPhysicsProps();
+        bool isCoveredLocation = CLeafSystem::bIsCamCovered || sampledHasCeiling;
+
+        if (leaf.m_eType == eDebrisType::INSECT && (leaf.m_bOverWater || isCoveredLocation)) {
+            if (!ResolveCoveredOrWaterInsect(leaf, biome, ground.nSurfaceType)) {
+                leaf.m_vecPos = CVector(rx, ry, -9999.0f);
+                CLeafSystem::SetLeafState(index, eLeafState::INACTIVE_RESPAWN);
+                return;
+            }
+            canopySpawn = false;
         }
 
-        bool allowHighSpawn = ((biome != eBiomeZone::DESERT) && leaf.m_bIsTreeLeaf && (leaf.m_eType == eDebrisType::LEAF))
-            || (CLeafSystem::sEnv.isFlying && CLeafSystem::bFlightCanopyBonus);
+        // Disable overhead canopy air-spawns inside tunnels, underpasses, and covered parking garages
+        bool allowHighSpawn = !isCoveredLocation &&
+            (((biome != eBiomeZone::DESERT) && canopySpawn && (leaf.m_eType == eDebrisType::LEAF))
+            || (CLeafSystem::sEnv.isFlying && CLeafSystem::bFlightCanopyBonus && canopySpawn));
         float scale = leaf.GetScale();
         eLeafState initialState = eLeafState::AIRBORNE;
 
         float surfaceChance = CLeafSystem::sEnv.camUnderwater ? 0.15f : 0.45f;
         bool spawnOnWaterSurface = !CLeafSystem::sEnv.isFlying && leaf.m_bOverWater && leaf.m_Phys.canFloatOnWater && (HashToFloat01(leaf.m_nRngState) < surfaceChance);
 
-        if (CLeafSystem::sEnv.isFlying) {
-            if (CLeafSystem::sEnv.flightKeepRatio <= 0.01f || HashToFloat01(leaf.m_nRngState) > CLeafSystem::sEnv.flightKeepRatio) {
+        if (!isCoveredLocation && CLeafSystem::sEnv.isFlying) {
+            if (!allowHighSpawn || CLeafSystem::sEnv.flightKeepRatio <= 0.01f || HashToFloat01(leaf.m_nRngState) > CLeafSystem::sEnv.flightKeepRatio) {
                 leaf.m_vecPos = CVector(rx, ry, -9999.0f);
                 CLeafSystem::SetLeafState(index, eLeafState::INACTIVE_RESPAWN);
                 return;
@@ -421,7 +481,8 @@ void CLeafSpawner::SpawnInitial(CLeaf& leaf, const CVector& centerPos, int index
             leaf.m_bCanopyDrift = true;
             initialState = eLeafState::AIRBORNE;
         }
-        else if (snapToGround && ground.vecNormal.z >= kSlope45CosThreshold) {
+        else if ((snapToGround || isCoveredLocation) && ground.vecNormal.z >= kSlope45CosThreshold) {
+            // Converted canopy leaves in covered areas snap onto the floor so vehicle drafts can still lift them
             rz = leaf.m_fGroundZ;
             leaf.m_vecUp = ground.vecNormal;
             CVector right = VecCross(leaf.m_vecForward, leaf.m_vecUp);
@@ -445,11 +506,22 @@ void CLeafSpawner::SpawnInitial(CLeaf& leaf, const CVector& centerPos, int index
     else {
         leaf.m_bOverWater = hasWater;
 
+        if (!hasValidType) {
+            leaf.m_vecPos = CVector(rx, ry, -9999.0f);
+            leaf.m_fLastSampleX = rx;
+            leaf.m_fLastSampleY = ry;
+            CLeafSystem::SetLeafState(index, eLeafState::INACTIVE_RESPAWN);
+            return;
+        }
+
         if (leaf.m_eType == eDebrisType::INSECT) {
-            leaf.m_eType = eDebrisType::LEAF;
-            leaf.m_nAtlasSlot = static_cast<unsigned char>(leaf.m_nRngState % 3u);
-            leaf.SetScale(CLeafSystem::fScaleMin + HashToFloat01(leaf.m_nRngState) * (CLeafSystem::fScaleMax - CLeafSystem::fScaleMin));
-            leaf.RebuildPhysicsProps();
+            if (!ResolveCoveredOrWaterInsect(leaf, biome, 0)) {
+                leaf.m_vecPos = CVector(rx, ry, -9999.0f);
+                leaf.m_fLastSampleX = rx;
+                leaf.m_fLastSampleY = ry;
+                CLeafSystem::SetLeafState(index, eLeafState::INACTIVE_RESPAWN);
+                return;
+            }
         }
 
         eLeafState initialState = eLeafState::AIRBORNE;
@@ -493,9 +565,10 @@ void CLeafSpawner::Respawn(CLeaf& leaf, const CVector& playerPos, int index, con
     else if (dy < -range && newY < playerPos.y - range * 0.5f) newY += range;
 
     eBiomeZone biome = CSurfaceScanner::DetectBiome(CVector(newX, newY, playerPos.z));
-    AssignTypeForLocation(leaf, biome, 0, leaf.m_bIsTreeLeaf);
+    bool canopySpawn = false;
+    bool hasValidType = AssignTypeInternal(leaf, biome, 0, leaf.m_bIsTreeLeaf, canopySpawn);
 
-    if (leaf.m_eType == eDebrisType::TUMBLEWEED) {
+    if (hasValidType && leaf.m_eType == eDebrisType::TUMBLEWEED) {
         GenerateDonutOuterSpawnXY(playerPos, leaf.m_nRngState, newX, newY);
     }
 
@@ -527,14 +600,21 @@ void CLeafSpawner::Respawn(CLeaf& leaf, const CVector& playerPos, int index, con
     bool hasWater = QueryWaterHeightLocal(newX, newY, playerPos.z, waterZ);
 
     GroundSampleResult ground;
-    if (CSurfaceScanner::SampleGround(newX, newY, playerPos.z, 15.0f, 120.0f, ground, true, false)) {
-        leaf.m_bOverWater = hasWater && (ground.fGroundZ <= waterZ - 0.02f);
+    bool sampledOverWater = false;
+    bool sampledHasCeiling = false;
+    if (SampleSpawnGroundCached(newX, newY, playerPos.z, hasWater, waterZ, currentTime, false, ground, sampledOverWater, sampledHasCeiling)) {
+        leaf.m_bOverWater = sampledOverWater;
         leaf.m_fGroundZ = ground.fGroundZ + (leaf.m_bOverWater ? kUnderwaterGroundZPadding : kGroundZPadding);
         leaf.m_nShade = static_cast<unsigned char>(ground.fShade01 * 255.0f);
         leaf.SetGroundNormal(ground.vecNormal);
 
-        if (leaf.m_eType != eDebrisType::TUMBLEWEED) {
-            AssignTypeForLocation(leaf, biome, ground.nSurfaceType, leaf.m_bIsTreeLeaf);
+        if (!hasValidType || leaf.m_eType != eDebrisType::TUMBLEWEED) {
+            hasValidType = AssignTypeInternal(leaf, biome, ground.nSurfaceType, leaf.m_bIsTreeLeaf, canopySpawn);
+            if (!hasValidType) {
+                leaf.m_vecPos.z = -9999.0f;
+                CLeafSystem::SetLeafState(index, eLeafState::INACTIVE_RESPAWN);
+                return;
+            }
             if (leaf.m_eType == eDebrisType::TUMBLEWEED) {
                 GenerateDonutOuterSpawnXY(playerPos, leaf.m_nRngState, newX, newY);
                 leaf.m_vecPos.x = newX;
@@ -542,8 +622,8 @@ void CLeafSpawner::Respawn(CLeaf& leaf, const CVector& playerPos, int index, con
                 leaf.m_fLastSampleX = newX;
                 leaf.m_fLastSampleY = newY;
                 hasWater = QueryWaterHeightLocal(newX, newY, playerPos.z, waterZ);
-                if (CSurfaceScanner::SampleGround(newX, newY, playerPos.z, 15.0f, 120.0f, ground, true, false)) {
-                    leaf.m_bOverWater = hasWater && (ground.fGroundZ <= waterZ - 0.02f);
+                if (SampleSpawnGroundCached(newX, newY, playerPos.z, hasWater, waterZ, currentTime, false, ground, sampledOverWater, sampledHasCeiling)) {
+                    leaf.m_bOverWater = sampledOverWater;
                     leaf.m_fGroundZ = ground.fGroundZ + (leaf.m_bOverWater ? kUnderwaterGroundZPadding : kGroundZPadding);
                     leaf.m_nShade = static_cast<unsigned char>(ground.fShade01 * 255.0f);
                     leaf.SetGroundNormal(ground.vecNormal);
@@ -551,21 +631,28 @@ void CLeafSpawner::Respawn(CLeaf& leaf, const CVector& playerPos, int index, con
             }
         }
 
-        if (leaf.m_eType == eDebrisType::INSECT && leaf.m_bOverWater) {
-            leaf.m_eType = eDebrisType::LEAF;
-            leaf.m_nAtlasSlot = static_cast<unsigned char>(leaf.m_nRngState % 3u);
-            leaf.SetScale(CLeafSystem::fScaleMin + HashToFloat01(leaf.m_nRngState) * (CLeafSystem::fScaleMax - CLeafSystem::fScaleMin));
-            leaf.RebuildPhysicsProps();
+        bool isCoveredLocation = CLeafSystem::bIsCamCovered || sampledHasCeiling;
+
+        if (leaf.m_eType == eDebrisType::INSECT && (leaf.m_bOverWater || isCoveredLocation)) {
+            if (!ResolveCoveredOrWaterInsect(leaf, biome, ground.nSurfaceType)) {
+                leaf.m_vecPos.z = -9999.0f;
+                CLeafSystem::SetLeafState(index, eLeafState::INACTIVE_RESPAWN);
+                return;
+            }
+            canopySpawn = false;
         }
 
-        bool allowHighSpawn = ((biome != eBiomeZone::DESERT) && leaf.m_bIsTreeLeaf && (leaf.m_eType == eDebrisType::LEAF)) || CLeafSystem::sEnv.isFlying;
+        // Disable overhead canopy air-spawns inside tunnels, underpasses, and covered parking garages
+        bool allowHighSpawn = !isCoveredLocation &&
+            (((biome != eBiomeZone::DESERT) && canopySpawn && (leaf.m_eType == eDebrisType::LEAF))
+            || (CLeafSystem::sEnv.isFlying && CLeafSystem::bFlightCanopyBonus && canopySpawn));
         float scale = leaf.GetScale();
 
         float surfaceChance = CLeafSystem::sEnv.camUnderwater ? 0.15f : 0.45f;
         bool spawnOnWaterSurface = !CLeafSystem::sEnv.isFlying && leaf.m_bOverWater && leaf.m_Phys.canFloatOnWater && (HashToFloat01(leaf.m_nRngState) < surfaceChance);
 
-        if (CLeafSystem::sEnv.isFlying) {
-            if (CLeafSystem::sEnv.flightKeepRatio <= 0.01f || HashToFloat01(leaf.m_nRngState) > CLeafSystem::sEnv.flightKeepRatio) {
+        if (!isCoveredLocation && CLeafSystem::sEnv.isFlying) {
+            if (!allowHighSpawn || CLeafSystem::sEnv.flightKeepRatio <= 0.01f || HashToFloat01(leaf.m_nRngState) > CLeafSystem::sEnv.flightKeepRatio) {
                 leaf.m_vecPos.z = -9999.0f;
                 CLeafSystem::SetLeafState(index, eLeafState::INACTIVE_RESPAWN);
                 return;
@@ -634,6 +721,7 @@ void CLeafSpawner::Respawn(CLeaf& leaf, const CVector& playerPos, int index, con
             CLeafSystem::SetLeafState(index, eLeafState::AIRBORNE);
         }
         else {
+            // Converted canopy leaves in covered areas snap onto the floor so vehicle drafts can still lift them
             leaf.m_vecPos.z = leaf.m_fGroundZ;
             leaf.m_vecVel = CVector(0.0f, 0.0f, 0.0f);
             leaf.m_vecUp = ground.vecNormal;
@@ -644,11 +732,18 @@ void CLeafSpawner::Respawn(CLeaf& leaf, const CVector& playerPos, int index, con
     else {
         leaf.m_bOverWater = hasWater;
 
+        if (!hasValidType) {
+            leaf.m_vecPos.z = -9999.0f;
+            CLeafSystem::SetLeafState(index, eLeafState::INACTIVE_RESPAWN);
+            return;
+        }
+
         if (leaf.m_eType == eDebrisType::INSECT) {
-            leaf.m_eType = eDebrisType::LEAF;
-            leaf.m_nAtlasSlot = static_cast<unsigned char>(leaf.m_nRngState % 3u);
-            leaf.SetScale(CLeafSystem::fScaleMin + HashToFloat01(leaf.m_nRngState) * (CLeafSystem::fScaleMax - CLeafSystem::fScaleMin));
-            leaf.RebuildPhysicsProps();
+            if (!ResolveCoveredOrWaterInsect(leaf, biome, 0)) {
+                leaf.m_vecPos.z = -9999.0f;
+                CLeafSystem::SetLeafState(index, eLeafState::INACTIVE_RESPAWN);
+                return;
+            }
         }
 
         if (hasWater && leaf.m_Phys.canFloatOnWater) {

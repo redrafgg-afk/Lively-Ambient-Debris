@@ -4,6 +4,7 @@
 #include "LeafSpawner.h"
 #include "LeafPhysics.h"
 #include "LeafRenderer.h"
+#include "LeafLightTracker.h"
 #include "../../Core/MathUtils.h"
 #include "../../Environment/WindSystem.h"
 #include "../../Environment/SurfaceScanner.h"
@@ -36,7 +37,16 @@ LeafEnvironmentState CLeafSystem::sEnv;
 bool CLeafSystem::bDynamicQuotaScaling = true;
 int CLeafSystem::nEffectiveQuota = 850;
 float CLeafSystem::fSmoothedFrameTime = 0.0167f;
-int CLeafSystem::nGroundRaycastBudget = 16;
+float CLeafSystem::fRaycastTokens = 16.0f;
+float CLeafSystem::fRespawnTokens = 16.0f;
+
+bool CLeafSystem::TryConsumeRaycastToken() {
+    if (fRaycastTokens >= 1.0f) {
+        fRaycastTokens -= 1.0f;
+        return true;
+    }
+    return false;
+}
 
 // Active Lists
 int CLeafSystem::aAirborneList[MAX_LEAVES_LIMIT];
@@ -121,6 +131,7 @@ float CLeafSystem::fFadeOutDuration = 0.65f;
 bool CLeafSystem::bSnapToGroundOnStart = true;
 bool CLeafSystem::bFlightCanopyBonus = true;
 bool CLeafSystem::bIsSystemSuppressed = false;
+bool CLeafSystem::bIsCamCovered = false;
 float CLeafSystem::fGroundZPadding = kGroundZPadding;
 float CLeafSystem::fUnderwaterGroundZPadding = kUnderwaterGroundZPadding;
 
@@ -350,7 +361,9 @@ void CLeafSystem::ProcessRespawnQueue(const CVector& playerPos, const CVector& w
     }
 }
 
-bool CLeafSystem::QueryGroundCached(float x, float y, float refZ, float currentTime, bool allowRaycast, GroundSampleResult& outGround, bool& outOverWater, float upOffset) {
+bool CLeafSystem::QueryGroundCached(float x, float y, float refZ, float currentTime, bool allowRaycast, GroundSampleResult& outGround, bool& outOverWater, float upOffset, bool* outHasCeiling) {
+    if (outHasCeiling) *outHasCeiling = false;
+
     int wx = WorldToCellCoord(x);
     int wy = WorldToCellCoord(y);
     int bucket = GetSpatialBucketIndex(wx, wy);
@@ -360,9 +373,9 @@ bool CLeafSystem::QueryGroundCached(float x, float y, float refZ, float currentT
     float heightDiff = std::fabs(entry.groundZ - refZ);
     bool cacheValid = (entry.worldCellX == wx && entry.worldCellY == wy &&
         cacheAge >= 0.0f && cacheAge < 2.5f &&
-        heightDiff < 3.5f);
+        heightDiff < 4.5f);
 
-    bool identicalRecentSample = cacheValid && (cacheAge < 0.55f) && (heightDiff < 1.25f);
+    bool identicalRecentSample = cacheValid && (cacheAge < 0.65f) && (heightDiff < 1.50f);
 
     if (cacheValid && (!allowRaycast || identicalRecentSample)) {
         outGround.bValid = !entry.overWater;
@@ -371,16 +384,18 @@ bool CLeafSystem::QueryGroundCached(float x, float y, float refZ, float currentT
         outGround.nSurfaceType = entry.surfaceType;
         outGround.fShade01 = static_cast<float>(entry.shade) * (1.0f / 255.0f);
         outOverWater = entry.overWater;
+        if (outHasCeiling) *outHasCeiling = entry.hasCeiling;
         return outGround.bValid;
     }
 
-    if (allowRaycast && nGroundRaycastBudget > 0) {
-        --nGroundRaycastBudget;
+    if (allowRaycast && TryConsumeRaycastToken()) {
         float waterZ = 0.0f;
         bool hasWater = QueryWaterHeightLocal(x, y, refZ, waterZ);
+        bool sampledCeiling = false;
 
-        if (CSurfaceScanner::SampleGround(x, y, refZ, upOffset, 50.0f, outGround, true, false)) {
+        if (CSurfaceScanner::SampleGround(x, y, refZ, upOffset, 65.0f, outGround, true, false, &sampledCeiling, false)) {
             outOverWater = hasWater && (outGround.fGroundZ <= waterZ - 0.02f);
+            if (outHasCeiling) *outHasCeiling = sampledCeiling;
             entry.worldCellX = wx;
             entry.worldCellY = wy;
             entry.timestamp = currentTime;
@@ -389,6 +404,7 @@ bool CLeafSystem::QueryGroundCached(float x, float y, float refZ, float currentT
             entry.surfaceType = outGround.nSurfaceType;
             entry.shade = static_cast<unsigned char>(outGround.fShade01 * 255.0f);
             entry.overWater = outOverWater;
+            entry.hasCeiling = sampledCeiling;
             return true;
         }
         else {
@@ -407,6 +423,7 @@ bool CLeafSystem::QueryGroundCached(float x, float y, float refZ, float currentT
             entry.surfaceType = 0;
             entry.shade = 216;
             entry.overWater = outOverWater;
+            entry.hasCeiling = false;
             return false;
         }
     }
@@ -418,6 +435,7 @@ bool CLeafSystem::QueryGroundCached(float x, float y, float refZ, float currentT
         outGround.nSurfaceType = entry.surfaceType;
         outGround.fShade01 = static_cast<float>(entry.shade) * (1.0f / 255.0f);
         outOverWater = entry.overWater;
+        if (outHasCeiling) *outHasCeiling = entry.hasCeiling;
         return outGround.bValid;
     }
 
@@ -439,11 +457,15 @@ void CLeafSystem::Init(const char* iniPath) {
     nRespawnCount = 0;
     nRaycastCursor = 0;
 
+    fRaycastTokens = 16.0f;
+    fRespawnTokens = 16.0f;
+
     for (int i = 0; i < SPATIAL_GRID_CELLS; ++i) {
         aSpatialCellHeads[i] = -1;
         aGroundCache[i].worldCellX = 0x7FFFFFFF;
         aGroundCache[i].worldCellY = 0x7FFFFFFF;
         aGroundCache[i].timestamp = -100.0f;
+        aGroundCache[i].hasCeiling = false;
     }
 
     for (int c = 0; c < CLUSTER_COUNT; ++c) {
@@ -462,8 +484,47 @@ void CLeafSystem::Init(const char* iniPath) {
     nGridOriginCellX = WorldToCellCoord(startPos.x) - (SPATIAL_GRID_DIM / 2);
     nGridOriginCellY = WorldToCellCoord(startPos.y) - (SPATIAL_GRID_DIM / 2);
 
+    GroundSampleResult initGround{};
+    bool initCovered = false;
+    bool initHasG = CSurfaceScanner::SampleGround(startPos.x, startPos.y, startPos.z, 1.25f, 65.0f, initGround, true, false, &initCovered, true);
+    if (!initCovered) {
+        // Top-down ceiling probe directly above camera (startZ > endZ required by GTA:SA ProcessVerticalLine)
+        CColPoint ceilCol;
+        CEntity* ceilEnt = nullptr;
+        initCovered = CWorld::ProcessVerticalLine(
+            CVector(startPos.x, startPos.y, startPos.z + 32.0f),
+            startPos.z + 0.35f,
+            ceilCol,
+            ceilEnt,
+            true,  // buildings
+            false, // vehicles
+            false, // peds
+            true,  // objects
+            false, // dummies
+            false, // doSeeThroughCheck
+            nullptr
+        );
+    }
+    bIsCamCovered = initCovered;
+
+    eBiomeZone initBiome = CSurfaceScanner::DetectBiome(startPos);
+    unsigned char initSurfType = initHasG ? initGround.nSurfaceType : 0;
+    int maxPoolCap = ClampInt(CLeafConfig::GetMaxConfiguredInstanceCap(), 0, MAX_LEAVES_LIMIT);
+    int initActiveCount = ClampInt(CLeafConfig::GetEffectiveInstanceCount(initBiome, initSurfType), 0, MAX_LEAVES_LIMIT);
+    nEffectiveQuota = initActiveCount;
+
+    float totalLeafSplit = fCanopyLeafPct + fGroundLeafPct;
+    float canopyRatio = (totalLeafSplit > 0.001f) ? (fCanopyLeafPct / totalLeafSplit) : 0.12f;
+    int canopyLeafCount = static_cast<int>(std::round(static_cast<float>(maxPoolCap) * canopyRatio));
+    if (fCanopyLeafPct > 0.0f && canopyLeafCount < 1 && maxPoolCap > 0) canopyLeafCount = 1;
+    if (canopyLeafCount > maxPoolCap) canopyLeafCount = maxPoolCap;
+
     for (int i = 0; i < MAX_LEAVES_LIMIT; ++i) {
         aInRespawnQueue[i] = false;
+        aLeaves[i].m_nRngState = 0x9E3779B9u ^ (static_cast<uint32_t>(i + 1) * 2654435761u);
+        aLeaves[i].m_vecForward = CVector(1.0f, 0.0f, 0.0f);
+        aLeaves[i].m_vecUp = CVector(0.0f, 0.0f, 1.0f);
+        aLeaves[i].m_bIsTreeLeaf = (i < canopyLeafCount);
         aLeaves[i].m_nState = eLeafState::INACTIVE_RESPAWN;
         aLeaves[i].m_nStateListPos = -1;
         aLeaves[i].m_nSpatialCell = -1;
@@ -472,23 +533,19 @@ void CLeafSystem::Init(const char* iniPath) {
         aLeaves[i].m_nClusterId = CLUSTER_COUNT;
     }
 
-    float totalLeafSplit = fCanopyLeafPct + fGroundLeafPct;
-    float canopyRatio = (totalLeafSplit > 0.001f) ? (fCanopyLeafPct / totalLeafSplit) : 0.12f;
-    int canopyLeafCount = static_cast<int>(std::round(static_cast<float>(nInstanceCount) * canopyRatio));
-    if (fCanopyLeafPct > 0.0f && canopyLeafCount < 1) canopyLeafCount = 1;
-    if (canopyLeafCount > nInstanceCount) canopyLeafCount = nInstanceCount;
-
-    for (int i = 0; i < nInstanceCount; ++i) {
-        bool isCanopySpawn = (i < canopyLeafCount);
-        CLeafSpawner::SpawnInitial(aLeaves[i], startPos, i, isCanopySpawn, bSnapToGroundOnStart);
+    for (int i = 0; i < initActiveCount; ++i) {
+        CLeafSpawner::SpawnInitial(aLeaves[i], startPos, i, aLeaves[i].m_bIsTreeLeaf, bSnapToGroundOnStart);
         UpdateLeafSpatialCell(i);
     }
 
+    CLeafLightTracker::Init();
     bInitialized = true;
 }
 
 void CLeafSystem::Shutdown() {
     if (!bInitialized) return;
+
+    CLeafLightTracker::Shutdown();
 
     for (int i = 0; i < 16; ++i) {
         if (aDecalTextures[i]) {
@@ -522,20 +579,48 @@ void CLeafSystem::Update(float baseDt, float currentTime) {
     sEnv.camHasWater = QueryWaterHeightLocal(camPos.x, camPos.y, camPos.z, sEnv.camWaterZ);
     sEnv.camUnderwater = sEnv.camHasWater && (camPos.z < sEnv.camWaterZ);
 
+    float safeDt = (baseDt > 0.0005f) ? baseDt : 0.0005f;
+    fRaycastTokens = ClampFloat(fRaycastTokens + 540.0f * safeDt, 0.0f, 16.0f);
+
+    GroundSampleResult camGround{};
+    bool camHasG = false;
     {
         static CVector s_LastCamProbePos(0.0f, 0.0f, 0.0f);
         static GroundSampleResult s_CachedCamGround{};
         static bool s_CachedCamHasG = false;
-        static int s_CamProbeCooldown = 0;
+        static bool s_CachedCamHasCeiling = false;
+        static float s_CamProbeTimer = 0.0f;
 
+        s_CamProbeTimer -= safeDt;
         float camProbeMoveSq = (camPos - s_LastCamProbePos).MagnitudeSqr();
-        if (camProbeMoveSq > 5.06f || --s_CamProbeCooldown <= 0) {
-            s_CachedCamHasG = CSurfaceScanner::SampleGround(camPos.x, camPos.y, camPos.z, 5.0f, 65.0f, s_CachedCamGround, true, false);
+        if (camProbeMoveSq > 5.06f || s_CamProbeTimer <= 0.0f) {
+            bool hasCeiling = false;
+            s_CachedCamHasG = CSurfaceScanner::SampleGround(camPos.x, camPos.y, camPos.z, 1.25f, 65.0f, s_CachedCamGround, true, false, &hasCeiling, true);
+            if (!hasCeiling) {
+                // Top-down ceiling probe directly above camera (startZ > endZ required by GTA:SA ProcessVerticalLine)
+                CColPoint ceilCol;
+                CEntity* ceilEnt = nullptr;
+                hasCeiling = CWorld::ProcessVerticalLine(
+                    CVector(camPos.x, camPos.y, camPos.z + 32.0f),
+                    camPos.z + 0.35f,
+                    ceilCol,
+                    ceilEnt,
+                    true,  // buildings
+                    false, // vehicles
+                    false, // peds
+                    true,  // objects
+                    false, // dummies
+                    false, // doSeeThroughCheck
+                    nullptr
+                );
+            }
+            s_CachedCamHasCeiling = hasCeiling;
             s_LastCamProbePos = camPos;
-            s_CamProbeCooldown = 4;
+            s_CamProbeTimer = 0.085f; // ~12 Hz delta-time probe cadence
         }
-        GroundSampleResult camGround = s_CachedCamGround;
-        bool camHasG = s_CachedCamHasG;
+        camGround = s_CachedCamGround;
+        camHasG = s_CachedCamHasG;
+        bIsCamCovered = s_CachedCamHasCeiling;
 
         // Open ocean detection: over deep water with no shallow seabed or land detected below
         bool isDeepOpenOcean = (!camHasG) && sEnv.camHasWater && (!sEnv.camUnderwater);
@@ -560,9 +645,10 @@ void CLeafSystem::Update(float baseDt, float currentTime) {
 
         float flightCanopyCeiling = fSpawnHeight + 8.0f;
         float highSkyCleanAlt = flightCanopyCeiling + 17.0f;
-        sEnv.isFlying = (!sEnv.camUnderwater) && (sEnv.camAltAboveGround > 6.5f);
+        sEnv.isFlying = (!bIsCamCovered) && (!sEnv.camUnderwater) && (sEnv.camAltAboveGround > 6.5f);
 
         if (!sEnv.isFlying) {
+            // Keep flightKeepRatio at 1.0f when grounded or covered so floor-snapped respawns stay active
             sEnv.flightKeepRatio = 1.0f;
         }
         else if (!bFlightCanopyBonus) {
@@ -582,10 +668,12 @@ void CLeafSystem::Update(float baseDt, float currentTime) {
         }
     }
 
+    eBiomeZone camBiome = CSurfaceScanner::DetectBiome(camPos);
+    unsigned char camSurfType = camHasG ? camGround.nSurfaceType : 0;
+    int activeLocationQuota = ClampInt(CLeafConfig::GetEffectiveInstanceCount(camBiome, camSurfType), 0, MAX_LEAVES_LIMIT);
+
     CVector playerPos = (player && player->m_matrix != nullptr) ? player->GetPosition() : camPos;
     sEnv.playerPosCache = playerPos;
-
-    float safeDt = (baseDt > 0.0005f) ? baseDt : 0.0005f;
 
     static CVector s_PrevCamPos(0.0f, 0.0f, 0.0f);
     static bool s_HasPrevCamPos = false;
@@ -604,11 +692,18 @@ void CLeafSystem::Update(float baseDt, float currentTime) {
         nGridOriginCellX = WorldToCellCoord(camPos.x) - (SPATIAL_GRID_DIM / 2);
         nGridOriginCellY = WorldToCellCoord(camPos.y) - (SPATIAL_GRID_DIM / 2);
         ResetAllSpatialLinks();
-        int safeQuota = ClampInt(nEffectiveQuota, 0, MAX_LEAVES_LIMIT);
+        int safeQuota = ClampInt(activeLocationQuota, 0, MAX_LEAVES_LIMIT);
+        nEffectiveQuota = safeQuota;
         for (int i = 0; i < safeQuota; ++i) {
             CLeafSpawner::SpawnInitial(aLeaves[i], camPos, i, aLeaves[i].m_bIsTreeLeaf, bSnapToGroundOnStart);
             aLeaves[i].m_fFadeAlpha = 1.0f;
             UpdateLeafSpatialCell(i);
+        }
+        for (int i = safeQuota; i < MAX_LEAVES_LIMIT; ++i) {
+            if (aLeaves[i].m_nState != eLeafState::INACTIVE_RESPAWN) {
+                SetLeafState(i, eLeafState::INACTIVE_RESPAWN);
+                RemoveLeafFromSpatialCell(i);
+            }
         }
     }
     else {
@@ -628,40 +723,50 @@ void CLeafSystem::Update(float baseDt, float currentTime) {
     int newOriginX = WorldToCellCoord(camPos.x) - (SPATIAL_GRID_DIM / 2);
     int newOriginY = WorldToCellCoord(camPos.y) - (SPATIAL_GRID_DIM / 2);
 
-    nGroundRaycastBudget = 16;
     int prevQuota = nEffectiveQuota;
 
-    if (bDynamicQuotaScaling) {
-        fSmoothedFrameTime = fSmoothedFrameTime * 0.90f + baseDt * 0.10f;
-        float targetRatio = (fSmoothedFrameTime > 0.020f) ? 0.80f : 1.00f;
+    if (activeLocationQuota <= 0) {
+        nEffectiveQuota = 0;
+    }
+    else if (bDynamicQuotaScaling) {
+        static float s_QuotaAdjustAccum = 0.0f;
+        float emaAlpha = ExpDecayAlpha(6.0f, safeDt);
+        fSmoothedFrameTime += (baseDt - fSmoothedFrameTime) * emaAlpha;
+        s_QuotaAdjustAccum += safeDt;
 
-        int targetQuota = static_cast<int>(nInstanceCount * targetRatio);
-        if (targetQuota < 16) targetQuota = 16;
-        if (targetQuota > MAX_LEAVES_LIMIT) targetQuota = MAX_LEAVES_LIMIT;
+        if (s_QuotaAdjustAccum >= 0.0333f) {
+            int steps = static_cast<int>(s_QuotaAdjustAccum / 0.0333f);
+            s_QuotaAdjustAccum -= static_cast<float>(steps) * 0.0333f;
 
-        if (nEffectiveQuota > targetQuota) {
-            nEffectiveQuota -= 4;
-            if (nEffectiveQuota < targetQuota) nEffectiveQuota = targetQuota;
+            float targetRatio = (fSmoothedFrameTime > 0.020f) ? 0.80f : 1.00f;
+            int minQuota = (activeLocationQuota < 16) ? activeLocationQuota : 16;
+            int targetQuota = ClampInt(static_cast<int>(activeLocationQuota * targetRatio), minQuota, MAX_LEAVES_LIMIT);
+
+            if (nEffectiveQuota > targetQuota) {
+                nEffectiveQuota -= 4 * steps;
+                if (nEffectiveQuota < targetQuota) nEffectiveQuota = targetQuota;
+            }
+            else if (nEffectiveQuota < targetQuota) {
+                nEffectiveQuota += 2 * steps;
+                if (nEffectiveQuota > targetQuota) nEffectiveQuota = targetQuota;
+            }
         }
-        else if (nEffectiveQuota < targetQuota) {
-            nEffectiveQuota += 2;
-            if (nEffectiveQuota > targetQuota) nEffectiveQuota = targetQuota;
+        else if (nEffectiveQuota > activeLocationQuota) {
+            nEffectiveQuota = activeLocationQuota;
         }
     }
     else {
-        nEffectiveQuota = nInstanceCount;
+        nEffectiveQuota = activeLocationQuota;
     }
 
     if (newOriginX != nGridOriginCellX || newOriginY != nGridOriginCellY) {
         nGridOriginCellX = newOriginX;
         nGridOriginCellY = newOriginY;
         ResetAllSpatialLinks();
-        int safeQuota = ClampInt(nEffectiveQuota, 0, MAX_LEAVES_LIMIT);
-        for (int i = 0; i < safeQuota; ++i) {
-            if (aLeaves[i].m_nState != eLeafState::INACTIVE_RESPAWN) {
-                UpdateLeafSpatialCell(i);
-            }
-        }
+        for (int i = 0; i < nAirborneCount; ++i) UpdateLeafSpatialCell(aAirborneList[i]);
+        for (int i = 0; i < nWaterCount; ++i) UpdateLeafSpatialCell(aWaterList[i]);
+        for (int i = 0; i < nDormantCount; ++i) UpdateLeafSpatialCell(aDormantList[i]);
+        for (int i = 0; i < nAttachedCount; ++i) UpdateLeafSpatialCell(aAttachedList[i]);
     }
 
     if (nEffectiveQuota < prevQuota) {
@@ -672,6 +777,9 @@ void CLeafSystem::Update(float baseDt, float currentTime) {
     }
     else if (nEffectiveQuota > prevQuota) {
         for (int i = prevQuota; i < nEffectiveQuota; ++i) {
+            if (aLeaves[i].m_nRngState == 0u) {
+                aLeaves[i].m_nRngState = 0x9E3779B9u ^ (static_cast<uint32_t>(i + 1) * 2654435761u);
+            }
             if (!aInRespawnQueue[i] && aLeaves[i].m_nState == eLeafState::INACTIVE_RESPAWN) {
                 EnqueueRespawn(i);
             }
@@ -679,7 +787,7 @@ void CLeafSystem::Update(float baseDt, float currentTime) {
     }
 
     float hour = static_cast<float>(CClock::ms_nGameClockHours);
-    sEnv.isNightOrDusk = (hour >= 19.0f || hour <= 6.0f);
+    sEnv.isNightOrDusk = (hour >= 18.0f || hour <= 7.0f);
 
     short oldW = CWeather::OldWeatherType;
     short newW = CWeather::NewWeatherType;
@@ -705,131 +813,154 @@ void CLeafSystem::Update(float baseDt, float currentTime) {
         }
     }
 
-    // 2. Collect closest moving peds & nearby attachable peds (single pass)
-    nActivePedCount = 0;
-    nAttachPedCacheCount = 0;
+    // Normalize GTA:SA per-tick moveSpeed to m/s regardless of high-FPS timestep scaling
+    float rawTimeStep = CTimer::ms_fTimeStep;
+    float velToMps = (rawTimeStep > 0.001f) ? (50.0f / rawTimeStep) : 50.0f;
+    float moveDirNormScale = (rawTimeStep > 0.001f) ? (1.0f / rawTimeStep) : 1.0f;
+
+    // 2. Time-sliced ped pool scan (30 Hz) with delta-time position extrapolation between scans
+    static float s_PedScanTimer = 0.0f;
+    s_PedScanTimer -= safeDt;
     float maxSearchDistSq = (fPositionRange + fRadius) * (fPositionRange + fRadius);
 
     if ((nMaxTriggerPeds > 0 || bAttachToPeds) && CPools::ms_pPedPool != nullptr) {
-        struct CandEntry { float distSq; LeafTriggerSource src; };
-        CandEntry pedCands[MAX_TRIGGER_PEDS_CAP];
-        int candCount = 0;
+        if (s_PedScanTimer <= 0.0f) {
+            s_PedScanTimer = 0.0333f;
+            nActivePedCount = 0;
+            nAttachPedCacheCount = 0;
 
-        int pedPoolSize = CPools::ms_pPedPool->m_nSize;
-        for (int i = 0; i < pedPoolSize; ++i) {
-            CPed* ped = CPools::ms_pPedPool->GetAt(i);
-            if (!ped || !ped->m_matrix || !ped->IsAlive() || ped->bInVehicle) continue;
+            struct CandEntry { float distSq; LeafTriggerSource src; };
+            CandEntry pedCands[MAX_TRIGGER_PEDS_CAP];
+            int candCount = 0;
 
-            CVector pPos = ped->GetPosition();
-            float distToCamSq = (pPos - camPos).MagnitudeSqr();
+            int pedPoolSize = CPools::ms_pPedPool->m_nSize;
+            for (int i = 0; i < pedPoolSize; ++i) {
+                CPed* ped = CPools::ms_pPedPool->GetAt(i);
+                if (!ped || !ped->m_matrix || !ped->IsAlive() || ped->bInVehicle) continue;
 
-            if (bAttachToPeds && distToCamSq < 324.0f && nAttachPedCacheCount < MAX_ATTACH_CACHE) {
-                aAttachPedCache[nAttachPedCacheCount++] = ped;
-            }
+                CVector pPos = ped->GetPosition();
+                float distToCamSq = (pPos - camPos).MagnitudeSqr();
 
-            if (nMaxTriggerPeds <= 0 || distToCamSq > maxSearchDistSq) continue;
+                if (bAttachToPeds && distToCamSq < 324.0f && nAttachPedCacheCount < MAX_ATTACH_CACHE) {
+                    aAttachPedCache[nAttachPedCacheCount++] = ped;
+                }
 
-            float spd = 0.0f;
-            if (ped == player) {
-                if (playerSpeed < 0.2f) continue;
-                spd = playerSpeed;
-            }
-            else {
-                float pedMoveSq = ped->m_vecMoveSpeed.MagnitudeSqr();
-                if (pedMoveSq < 0.000016f) continue;
-                spd = std::sqrt(pedMoveSq) * 50.0f;
-            }
+                if (nMaxTriggerPeds <= 0 || distToCamSq > maxSearchDistSq) continue;
 
-            LeafTriggerSource src = { pPos, ped->m_vecMoveSpeed, spd, fRadius, fForce, fTriggerChance, false };
-
-            int insertIdx = candCount;
-            while (insertIdx > 0 && pedCands[insertIdx - 1].distSq > distToCamSq) {
-                if (insertIdx < nMaxTriggerPeds) pedCands[insertIdx] = pedCands[insertIdx - 1];
-                --insertIdx;
-            }
-            if (insertIdx < nMaxTriggerPeds) {
-                pedCands[insertIdx] = { distToCamSq, src };
-                if (candCount < nMaxTriggerPeds) ++candCount;
-            }
-        }
-
-        nActivePedCount = candCount;
-        for (int k = 0; k < candCount; ++k) aActivePeds[k] = pedCands[k].src;
-    }
-
-    // 3. Single-pass vehicle pool scan for physics triggers, attachment cache & night headlights
-    nActiveVehCount = 0;
-    nAttachVehCacheCount = 0;
-    nHeadlightCount = 0;
-    float maxVehSearchSq = (fPositionRange + 22.0f) * (fPositionRange + 22.0f);
-
-    if ((nMaxTriggerVehicles > 0 || sEnv.isNightOrDusk || bAttachToVehicles) && CPools::ms_pVehiclePool != nullptr) {
-        struct CandEntry { float distSq; LeafTriggerSource src; };
-        CandEntry vehCands[MAX_TRIGGER_VEHS_CAP];
-        int candCount = 0;
-
-        int vehPoolSize = CPools::ms_pVehiclePool->m_nSize;
-        for (int i = 0; i < vehPoolSize; ++i) {
-            CVehicle* veh = CPools::ms_pVehiclePool->GetAt(i);
-            if (!veh || !veh->m_matrix) continue;
-
-            CVector vPos = veh->GetPosition();
-            float distToCamSq = (vPos - camPos).MagnitudeSqr();
-
-            if (bAttachToVehicles && veh->m_nStatus != STATUS_WRECKED && distToCamSq < 576.0f && nAttachVehCacheCount < MAX_ATTACH_CACHE) {
-                aAttachVehCache[nAttachVehCacheCount++] = veh;
-            }
-
-            bool hasLightsOn = (veh->bLightsOn != 0) || (veh->m_pDriver != nullptr && veh->bEngineOn != 0);
-            if (sEnv.isNightOrDusk && nHeadlightCount < 8 && hasLightsOn && distToCamSq < 4900.0f) {
-                CVector fwd = veh->GetForward();
-                fwd.z -= 0.07f;
-                FastVecNormalize(fwd);
-
-                // Offset headlight origin slightly inward so the beam aligns flush with the vehicle body
-                CVector lampOrigin = vPos + (fwd * 1.45f);
-                aHeadlights[nHeadlightCount].pos = lampOrigin;
-                aHeadlights[nHeadlightCount].fwd = fwd;
-                aHeadlights[nHeadlightCount].cellX = WorldToCellCoord(lampOrigin.x);
-                aHeadlights[nHeadlightCount].cellY = WorldToCellCoord(lampOrigin.y);
-                ++nHeadlightCount;
-            }
-
-            if (nMaxTriggerVehicles > 0 && distToCamSq <= maxVehSearchSq) {
-                bool isAircraft = (veh->m_nVehicleSubClass == VEHICLE_HELI || veh->m_nVehicleSubClass == VEHICLE_PLANE);
-                bool rotorSpinning = isAircraft && (veh->m_pDriver != nullptr || veh->bEngineOn);
-
-                float moveSq = veh->m_vecMoveSpeed.MagnitudeSqr();
-                if (!rotorSpinning && moveSq < 0.0009f) continue;
-
-                float spd = (moveSq > 1e-6f) ? (std::sqrt(moveSq) * 50.0f) : 0.0f;
-
-                LeafTriggerSource src;
-                if (rotorSpinning) {
-                    src = { vPos, veh->m_vecMoveSpeed, ClampFloat(spd + 25.0f, 25.0f, 90.0f), 20.0f, fVehicleForce * 1.25f, 1.0f, true };
+                float spd = 0.0f;
+                if (ped == player) {
+                    if (playerSpeed < 0.2f) continue;
+                    spd = playerSpeed;
                 }
                 else {
-                    // Geser titik pemicu maju ke area bumper depan agar daun terangkat tepat saat moncong melintas
-                    CVector vehFwd = veh->GetForward();
-                    CVector bumperTriggerPos = vPos + (vehFwd * 1.45f);
-                    float narrowedRadius = fVehicleRadius * 0.82f;
-                    src = { bumperTriggerPos, veh->m_vecMoveSpeed, spd, narrowedRadius, fVehicleForce, fVehicleLiftChance, false };
+                    float pedMoveSq = ped->m_vecMoveSpeed.MagnitudeSqr();
+                    if (pedMoveSq < 0.000004f) continue;
+                    spd = std::sqrt(pedMoveSq) * velToMps;
+                    if (spd < 0.2f) continue;
                 }
+
+                LeafTriggerSource src = { pPos, ped->m_vecMoveSpeed * moveDirNormScale, spd, fRadius, fForce, fTriggerChance, false };
 
                 int insertIdx = candCount;
-                while (insertIdx > 0 && vehCands[insertIdx - 1].distSq > distToCamSq) {
-                    if (insertIdx < nMaxTriggerVehicles) vehCands[insertIdx] = vehCands[insertIdx - 1];
+                while (insertIdx > 0 && pedCands[insertIdx - 1].distSq > distToCamSq) {
+                    if (insertIdx < nMaxTriggerPeds) pedCands[insertIdx] = pedCands[insertIdx - 1];
                     --insertIdx;
                 }
-                if (insertIdx < nMaxTriggerVehicles) {
-                    vehCands[insertIdx] = { distToCamSq, src };
-                    if (candCount < nMaxTriggerVehicles) ++candCount;
+                if (insertIdx < nMaxTriggerPeds) {
+                    pedCands[insertIdx] = { distToCamSq, src };
+                    if (candCount < nMaxTriggerPeds) ++candCount;
                 }
             }
-        }
 
-        nActiveVehCount = candCount;
-        for (int k = 0; k < candCount; ++k) aActiveVehs[k] = vehCands[k].src;
+            nActivePedCount = candCount;
+            for (int k = 0; k < candCount; ++k) aActivePeds[k] = pedCands[k].src;
+        }
+        else {
+            for (int k = 0; k < nActivePedCount; ++k) {
+                aActivePeds[k].pos += aActivePeds[k].moveDir * (50.0f * safeDt);
+            }
+        }
+    }
+    else {
+        nActivePedCount = 0;
+        nAttachPedCacheCount = 0;
+    }
+
+    // 3. Time-sliced vehicle pool scan (30 Hz, staggered 16.7ms from peds) with extrapolation
+    static float s_VehScanTimer = 0.0167f;
+    s_VehScanTimer -= safeDt;
+    float maxVehSearchSq = (fPositionRange + 22.0f) * (fPositionRange + 22.0f);
+
+    CLeafLightTracker::Update(safeDt, camPos, sEnv.isNightOrDusk);
+
+    if ((nMaxTriggerVehicles > 0 || bAttachToVehicles) && CPools::ms_pVehiclePool != nullptr) {
+        if (s_VehScanTimer <= 0.0f) {
+            s_VehScanTimer = 0.0333f;
+            nActiveVehCount = 0;
+            nAttachVehCacheCount = 0;
+            nHeadlightCount = 0;
+
+            struct CandEntry { float distSq; LeafTriggerSource src; };
+            CandEntry vehCands[MAX_TRIGGER_VEHS_CAP];
+            int candCount = 0;
+
+            int vehPoolSize = CPools::ms_pVehiclePool->m_nSize;
+            for (int i = 0; i < vehPoolSize; ++i) {
+                CVehicle* veh = CPools::ms_pVehiclePool->GetAt(i);
+                if (!veh || !veh->m_matrix) continue;
+
+                CVector vPos = veh->GetPosition();
+                float distToCamSq = (vPos - camPos).MagnitudeSqr();
+
+                if (bAttachToVehicles && veh->m_nStatus != STATUS_WRECKED && distToCamSq < 576.0f && nAttachVehCacheCount < MAX_ATTACH_CACHE) {
+                    aAttachVehCache[nAttachVehCacheCount++] = veh;
+                }
+
+                if (nMaxTriggerVehicles > 0 && distToCamSq <= maxVehSearchSq) {
+                    bool isAircraft = (veh->m_nVehicleSubClass == VEHICLE_HELI || veh->m_nVehicleSubClass == VEHICLE_PLANE);
+                    bool rotorSpinning = isAircraft && (veh->m_pDriver != nullptr || veh->bEngineOn);
+
+                    float moveSq = veh->m_vecMoveSpeed.MagnitudeSqr();
+                    float spd = (moveSq > 1e-8f) ? (std::sqrt(moveSq) * velToMps) : 0.0f;
+                    if (!rotorSpinning && spd < 1.5f) continue;
+
+                    LeafTriggerSource src;
+                    if (rotorSpinning) {
+                        src = { vPos, veh->m_vecMoveSpeed * moveDirNormScale, ClampFloat(spd + 25.0f, 25.0f, 90.0f), 20.0f, fVehicleForce * 1.25f, 1.0f, true };
+                    }
+                    else {
+                        // Shift trigger point forward toward front bumper so leaves lift as the nose passes
+                        CVector vehFwd = veh->GetForward();
+                        CVector bumperTriggerPos = vPos + (vehFwd * 1.45f);
+                        float narrowedRadius = fVehicleRadius * 0.82f;
+                        src = { bumperTriggerPos, veh->m_vecMoveSpeed * moveDirNormScale, spd, narrowedRadius, fVehicleForce, fVehicleLiftChance, false };
+                    }
+
+                    int insertIdx = candCount;
+                    while (insertIdx > 0 && vehCands[insertIdx - 1].distSq > distToCamSq) {
+                        if (insertIdx < nMaxTriggerVehicles) vehCands[insertIdx] = vehCands[insertIdx - 1];
+                        --insertIdx;
+                    }
+                    if (insertIdx < nMaxTriggerVehicles) {
+                        vehCands[insertIdx] = { distToCamSq, src };
+                        if (candCount < nMaxTriggerVehicles) ++candCount;
+                    }
+                }
+            }
+
+            nActiveVehCount = candCount;
+            for (int k = 0; k < candCount; ++k) aActiveVehs[k] = vehCands[k].src;
+        }
+        else {
+            for (int k = 0; k < nActiveVehCount; ++k) {
+                aActiveVehs[k].pos += aActiveVehs[k].moveDir * (50.0f * safeDt);
+            }
+        }
+    }
+    else {
+        nActiveVehCount = 0;
+        nAttachVehCacheCount = 0;
+        nHeadlightCount = 0;
     }
 
     ++nFrameCounter;
@@ -837,18 +968,31 @@ void CLeafSystem::Update(float baseDt, float currentTime) {
     const CVector& windVec = CWindSystem::vecActiveWindForce;
     const float canopyScale = CWindSystem::fCanopyDriftScale;
 
-    // 4. Staggered Out-of-Bounds Check & Update Fade Alpha
-    int oobSlice = static_cast<int>(nFrameCounter & 3u);
+    // 4. Delta-Time Staggered Out-of-Bounds Check (15 Hz full sweep) & Update Fade Alpha
+    static float s_OobAccum = 0.0f;
+    static int s_OobCursor = 0;
+    s_OobAccum += safeDt;
+    int oobBatch = 0;
+    if (nEffectiveQuota > 0 && s_OobAccum >= 0.008f) {
+        oobBatch = ClampInt(static_cast<int>(static_cast<float>(nEffectiveQuota) * 15.0f * s_OobAccum), 1, nEffectiveQuota);
+        s_OobAccum = 0.0f;
+    }
+
     float fadeOutScale = ClampFloat(1.0f + (fCamHorizSpeed * 0.14f), 1.0f, 4.5f);
     float effFadeOut = fFadeOutDuration / fadeOutScale;
+
+    for (int b = 0; b < oobBatch; ++b) {
+        if (s_OobCursor >= nEffectiveQuota) s_OobCursor = 0;
+        int idx = s_OobCursor++;
+        CLeaf& leaf = aLeaves[idx];
+        if (leaf.m_nState != eLeafState::INACTIVE_RESPAWN && !leaf.m_bFadingOut && leaf.CheckOutOfBounds(camPos)) {
+            leaf.BeginFadeOut(effFadeOut);
+        }
+    }
 
     for (int i = 0; i < nEffectiveQuota; ++i) {
         CLeaf& leaf = aLeaves[i];
         if (leaf.m_nState == eLeafState::INACTIVE_RESPAWN) continue;
-
-        if (((i & 3) == oobSlice) && !leaf.m_bFadingOut && leaf.CheckOutOfBounds(camPos)) {
-            leaf.BeginFadeOut(effFadeOut);
-        }
 
         if (leaf.m_bFadingOut || leaf.m_fFadeAlpha < 1.0f) {
             leaf.UpdateFade(baseDt, i);
@@ -866,17 +1010,22 @@ void CLeafSystem::Update(float baseDt, float currentTime) {
         }
     }
 
-    int respawnBudget = 8 + static_cast<int>(ClampFloat(fCamHorizSpeed * 0.55f, 0.0f, 12.0f));
-    ProcessRespawnQueue(camPos, windVec, currentTime, respawnBudget);
+    fRespawnTokens = ClampFloat(fRespawnTokens + (480.0f + fCamHorizSpeed * 32.0f) * safeDt, 0.0f, 16.0f);
+    int respawnBudget = static_cast<int>(fRespawnTokens);
+    if (respawnBudget > 0) {
+        fRespawnTokens -= static_cast<float>(respawnBudget);
+        ProcessRespawnQueue(camPos, windVec, currentTime, respawnBudget);
+    }
 
     // 5. Event-Driven Spatial Activation for Dormant Particles
     CLeafPhysics::DispatchEventDrivenActivations(currentTime, windVec);
 
-    // Round-robin raycast eligibility window
+    // Round-robin raycast eligibility window (scaled by delta time)
     int totalDynamic = nAirborneCount + nWaterCount;
     int raycastWindowStart = (totalDynamic > 0) ? (nRaycastCursor % totalDynamic) : 0;
     if (totalDynamic > 0) {
-        nRaycastCursor = (nRaycastCursor + 24) % totalDynamic;
+        int windowAdvance = ClampInt(static_cast<int>(1440.0f * safeDt), 1, totalDynamic);
+        nRaycastCursor = (nRaycastCursor + windowAdvance) % totalDynamic;
     }
 
     // 5b. Update Attached Entity List (debris clinging to vehicles, peds, or player)
@@ -896,7 +1045,7 @@ void CLeafSystem::Update(float baseDt, float currentTime) {
         }
     }
 
-    // 6. Update Active Water Drift List
+    // 6. Update Active Water Drift List (Delta-Time Distance LOD: Full <12m, 30Hz 12-22m, 15Hz >22m)
     for (int i = nWaterCount - 1; i >= 0; --i) {
         int leafIdx = aWaterList[i];
         CLeaf& leaf = aLeaves[leafIdx];
@@ -906,12 +1055,12 @@ void CLeafSystem::Update(float baseDt, float currentTime) {
         float distSq = dxC * dxC + dyC * dyC;
 
         leaf.m_fSimAccumDt += baseDt;
-        int stepMask = (distSq < 144.0f) ? 0 : ((distSq < 484.0f) ? 1 : 3);
-        if (((leafIdx + static_cast<int>(nFrameCounter)) & stepMask) != 0) {
+        float minStepDt = (distSq < 144.0f) ? 0.0f : ((distSq < 484.0f) ? (0.03333f - baseDt * 0.5f) : (0.06667f - baseDt * 0.5f));
+        if (leaf.m_fSimAccumDt < minStepDt) {
             continue;
         }
 
-        float stepDt = leaf.m_fSimAccumDt;
+        float stepDt = ClampFloat(leaf.m_fSimAccumDt, 0.0f, 0.10f);
         leaf.m_fSimAccumDt = 0.0f;
 
         int relSlot = (i - raycastWindowStart + totalDynamic) % (totalDynamic > 0 ? totalDynamic : 1);
@@ -921,7 +1070,7 @@ void CLeafSystem::Update(float baseDt, float currentTime) {
         UpdateLeafSpatialCell(leafIdx);
     }
 
-    // 7. Update Active Airborne List
+    // 7. Update Active Airborne List (Delta-Time Distance LOD: Full <12m, 30Hz 12-22m, 15Hz >22m)
     for (int i = nAirborneCount - 1; i >= 0; --i) {
         int leafIdx = aAirborneList[i];
         CLeaf& leaf = aLeaves[leafIdx];
@@ -932,26 +1081,18 @@ void CLeafSystem::Update(float baseDt, float currentTime) {
 
         leaf.m_fSimAccumDt += baseDt;
 
+        float minStepDt = 0.0f;
         if (leaf.m_eType == eDebrisType::TUMBLEWEED) {
-            if (distSq > 1024.0f) {
-                if (leaf.m_fSimAccumDt < (0.04167f - baseDt * 0.5f)) {
-                    continue;
-                }
-            }
-            else if (distSq > 324.0f) {
-                if (leaf.m_fSimAccumDt < (0.03333f - baseDt * 0.5f)) {
-                    continue;
-                }
-            }
+            if (distSq > 1024.0f) minStepDt = 0.04167f - baseDt * 0.5f;
+            else if (distSq > 324.0f) minStepDt = 0.03333f - baseDt * 0.5f;
         }
         else {
-            int stepMask = 0;
-            if (distSq > 484.0f) stepMask = 3;
-            else if (distSq > 144.0f) stepMask = 1;
+            if (distSq > 484.0f) minStepDt = 0.06667f - baseDt * 0.5f;
+            else if (distSq > 144.0f) minStepDt = 0.03333f - baseDt * 0.5f;
+        }
 
-            if (((leafIdx + static_cast<int>(nFrameCounter)) & stepMask) != 0) {
-                continue;
-            }
+        if (leaf.m_fSimAccumDt < minStepDt) {
+            continue;
         }
 
         float stepDt = ClampFloat(leaf.m_fSimAccumDt, 0.0f, 0.10f);
